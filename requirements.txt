@@ -1,0 +1,15 @@
+fastapi
+uvicorn
+python-multipart
+sqlalchemy>=2
+psycopg2-binary
+requests
+pydantic
+openpyxl
+reportlab
+qrcode[pil]
+google-auth
+httpx
+python-dotenv
+alembic
+cryptography
