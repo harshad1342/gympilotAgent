@@ -1,418 +1,289 @@
+"""Owner-managed Exotel: two gyms, two accounts. All provider traffic is mocked."""
 import asyncio
+import datetime as dt
 import json
 import os
 import unittest
-from datetime import timedelta
-from urllib.parse import urlencode
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
+import requests
+from cryptography.fernet import Fernet
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from starlette.requests import Request
 
 import app
-import extras
 from gympilot_core.database import Base
-from gympilot_core.models import Gym, Job, Member
+from gympilot_core.integrations.exotel import callbacks, routes, service
+from gympilot_core.integrations.exotel.schemas import ExotelCredentialsInput, ExotelSettingsInput
+from gympilot_core.models import ExotelCallAttempt, ExotelSettings, Gym, Job, Member, Notif, User
 from gympilot_core.routes.core import retry as retry_job
-from gympilot_core.schemas import N8nJobCallback
+
+ENV = {"ENC_KEY": Fernet.generate_key().decode(), "EXOTEL_WEBHOOK_SECRET": "hook-secret",
+       "PUBLIC_URL": "https://gym.example.test"}
+POST = "gympilot_core.integrations.exotel.client.requests.post"
+GET = "gympilot_core.integrations.exotel.client.requests.get"
+NOON_IST = dt.datetime(2026, 12, 17, 6, 30)
 
 
-class ExotelCallTests(unittest.TestCase):
+def ok(sid="sid-1"):
+    r = Mock(status_code=200)
+    r.json.return_value = {"Call": {"Sid": sid, "Status": "in-progress"}}
+    return r
+
+
+class Base2(unittest.TestCase):
     def setUp(self):
-        self.engine = create_engine(
-            "sqlite://",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-        Base.metadata.create_all(self.engine)
-        self.Session = sessionmaker(self.engine, expire_on_commit=False)
-        self.db = self.Session()
-        self.gym = Gym(
-            name="Test Gym",
-            public_id="GYM-TEST",
-            q_start=0,
-            q_end=24,
-            call_limit=200,
-            paused=False,
-            suspended=False,
-            call_on=True,
-        )
-        self.db.add(self.gym)
+        patcher = patch.dict(os.environ, ENV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        clock = patch("gympilot_core.integrations.exotel.service.now", return_value=NOON_IST)
+        clock.start()
+        self.addCleanup(clock.stop)
+        app._lg.clear()
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        Base.metadata.create_all(engine)
+        self.addCleanup(engine.dispose)
+        self.db = sessionmaker(engine, expire_on_commit=False)()
+        self.addCleanup(self.db.close)
+        self.a, self.ma, self.ja = self.make("A")
+        self.b, self.mb, self.jb = self.make("B")
+
+    def make(self, tag):
+        gym = Gym(name=f"Gym {tag}", public_id=f"GYM-{tag}", q_start=0, q_end=24, call_limit=200, call_on=True,
+                  paused=False, suspended=False)
+        self.db.add(gym)
         self.db.flush()
-        self.member = Member(
-            gym_id=self.gym.id,
-            code="MEM-TEST-1",
-            name="Test Member",
-            phone="919999999999",
-            plan="Monthly",
-            amount=0,
-            join_date=app.today(),
-            expiry=app.today() + timedelta(days=30),
-            consent_call=True,
-            consent_wa=True,
-            opted_out=False,
-        )
-        self.db.add(self.member)
+        member = Member(gym_id=gym.id, code=f"M-{tag}", name=f"Member {tag}", phone="919999999999", plan="Monthly",
+                        join_date=app.today(), expiry=app.today() + dt.timedelta(30), consent_call=True,
+                        consent_wa=True, opted_out=False)
+        self.db.add(member)
         self.db.flush()
-        self.job = Job(
-            gym_id=self.gym.id,
-            member_id=self.member.id,
-            kind="CALL",
-            purpose="TEST",
-            ref="",
-            key="CALL:TEST:1",
-            text="Test call",
-            status="PENDING",
-            run_at=app.now() - timedelta(minutes=1),
-            created=app.now(),
-        )
-        self.db.add(self.job)
+        job = self.job(gym, member, "1")
+        return gym, member, job
+
+    def job(self, gym, member, ref):
+        job = Job(gym_id=gym.id, member_id=member.id, kind="CALL", purpose="TEST", ref=ref, key=f"T:{ref}:{member.id}",
+                  text="x", status="PENDING", run_at=app.now() - dt.timedelta(minutes=1), created=app.now())
+        self.db.add(job)
         self.db.commit()
-        self.credentials = {
-            "EXOTEL_SID": "test-account",
-            "EXOTEL_KEY": "test-key",
-            "EXOTEL_TOKEN": "test-token",
-            "EXOTEL_CALLER_ID": "test-caller",
-            "EXOTEL_FLOW_URL": "https://flow.example.test",
-            "EXOTEL_WEBHOOK_SECRET": "test-webhook-secret",
-            "PUBLIC_URL": "https://gym.example.test",
-            "N8N_WEBHOOK_URL": "https://n8n.example.test/webhook/jobs",
-            "N8N_SECRET": "test-n8n-secret",
-        }
+        return job
 
-    def tearDown(self):
-        self.db.close()
-        self.engine.dispose()
+    def configure(self, gym, tag, **extra):
+        body = ExotelSettingsInput(exotel_sid=f"sid{tag}", api_key=f"key-{tag}", api_token=f"token-{tag}",
+                                   caller_id="08047000000" if tag == "A" else "08047111111", is_enabled=True,
+                                   flow_apps={"hi": "111" if tag == "A" else "222"}, call_start_hour=9,
+                                   call_end_hour=21, **extra)
+        with patch(GET, return_value=Mock(status_code=200)):
+            return routes.save_settings(body, gym, User(id=1, role="OWNER", email="o@x.test"), self.db)
 
-    def request(self, job_id, call_sid, status, token=None, legacy_secret=None, content_type="application/json"):
-        query = {}
-        if token is not None:
-            query["token"] = token
-        if legacy_secret is not None:
-            query["secret"] = legacy_secret
-        fields = {"CallSid": call_sid, "Status": status}
-        header_content_type = content_type
-        if content_type == "application/json":
-            body = json.dumps(fields).encode()
-        elif content_type == "application/x-www-form-urlencoded":
-            body = urlencode(fields).encode()
-        elif content_type == "multipart/form-data":
-            boundary = "gympilot-test-boundary"
-            header_content_type += "; boundary=" + boundary
-            body = b"".join(
-                (
-                    f"--{boundary}\r\n"
-                    f'Content-Disposition: form-data; name="{key}"\r\n\r\n'
-                    f"{value}\r\n"
-                ).encode()
-                for key, value in fields.items()
-            ) + f"--{boundary}--\r\n".encode()
-        else:
-            body = b"{}"
-        scope = {
-            "type": "http",
-            "asgi": {"version": "3.0"},
-            "http_version": "1.1",
-            "method": "POST",
-            "scheme": "https",
-            "path": "/api/webhooks/call",
-            "raw_path": b"/api/webhooks/call",
-            "query_string": urlencode(query).encode(),
-            "headers": [(b"content-type", header_content_type.encode())],
-            "client": ("127.0.0.1", 12345),
-            "server": ("gym.example.test", 443),
-        }
-        received = False
+    def run_worker(self, gym):
+        with patch("extras.gym_verified", return_value=True):
+            app.run_jobs(self.db, gym)
+
+    def reload(self, row):
+        self.db.refresh(row)
+        return row
+
+    def callback(self, job, status, sid="sid-1", token=None):
+        token = service.callback_token(job.id) if token is None else token
+        body = json.dumps({"CallSid": sid, "Status": status, "ConversationDuration": "12"}).encode()
 
         async def receive():
-            nonlocal received
-            if received:
-                return {"type": "http.disconnect"}
-            received = True
             return {"type": "http.request", "body": body, "more_body": False}
 
-        return Request(scope, receive)
+        req = Request({"type": "http", "method": "POST", "path": "/api/webhooks/call",
+                       "query_string": f"token={token}".encode(),
+                       "headers": [(b"content-type", b"application/json")]}, receive)
+        return asyncio.run(callbacks.call_hook(req, self.db))
 
-    def callback(self, status, token=None, call_sid="test-call-sid", secret="test-webhook-secret"):
-        with patch.dict(os.environ, {"EXOTEL_WEBHOOK_SECRET": secret}, clear=False):
-            callback_token = token or app.exotel_callback_token(self.job.id)
-            request = self.request(self.job.id, call_sid, status, token=callback_token)
-            return asyncio.run(extras.call_hook(request, self.db))
 
-    def run_worker(self):
-        with patch("extras.gym_verified", return_value=True):
-            app.run_jobs(self.db, self.gym)
+class TenantTests(Base2):
+    def test_each_gym_dials_with_its_own_account_caller_id_and_flow(self):
+        self.configure(self.a, "A")
+        self.configure(self.b, "B")
+        with patch(POST, side_effect=[ok("s-a"), ok("s-b")]) as post:
+            self.run_worker(self.a)
+            self.run_worker(self.b)
+        for call, tag, app_id, caller in zip(post.call_args_list, "AB", ("111", "222"),
+                                             ("08047000000", "08047111111")):
+            self.assertIn(f"/Accounts/sid{tag}/Calls/connect.json", call.args[0])
+            self.assertTrue(call.args[0].startswith("https://api.in.exotel.com/"))
+            self.assertEqual(call.kwargs["auth"], (f"key-{tag}", f"token-{tag}"))
+            self.assertEqual(call.kwargs["data"]["CallerId"], caller)
+            self.assertTrue(call.kwargs["data"]["Url"].endswith(f"/sid{tag}/exoml/start_voice/{app_id}"))
+        self.assertEqual(self.reload(self.ja).status, "DISPATCHED")
 
-    def test_direct_dispatch_saves_call_sid_and_does_not_use_n8n(self):
-        response = Mock(status_code=200)
-        response.json.return_value = {"Call": {"Sid": "test-call-sid", "Status": "in-progress"}}
-        with patch.dict(os.environ, self.credentials, clear=False), patch("app.requests.post", return_value=response) as post:
-            self.run_worker()
+    def test_unconfigured_gym_is_skipped_and_never_borrows_another_account(self):
+        self.configure(self.a, "A")
+        with patch.dict(os.environ, {"EXOTEL_SID": "platform", "EXOTEL_KEY": "k", "EXOTEL_TOKEN": "t"}), \
+                patch(POST) as post:
+            self.run_worker(self.b)
+        post.assert_not_called()
+        self.assertEqual(self.reload(self.jb).status, "SKIPPED")
+        self.assertIn("setup is required", self.jb.error)
+        self.assertTrue(self.db.scalar(select(Notif.id).where(Notif.gym_id == self.b.id)))
 
+    def test_secrets_are_encrypted_and_never_returned(self):
+        shown = json.dumps(self.configure(self.a, "A"))
+        row = service.settings_for(self.db, self.a.id)
+        self.assertNotIn("token-A", row.encrypted_api_token + shown)
+        self.assertNotIn("key-A", row.encrypted_api_key + shown)
+        self.assertIsNone(service.settings_for(self.db, self.b.id))
+        self.assertFalse(routes.get_settings(self.b, self.db)["configured"])
+
+    def test_another_gyms_account_sid_is_refused(self):
+        self.configure(self.a, "A")
+        with self.assertRaises(HTTPException) as err:
+            self.configure(self.b, "A")
+        self.assertEqual(err.exception.status_code, 409)
+
+    def test_missing_encryption_key_stores_nothing(self):
+        with patch.dict(os.environ, {"ENC_KEY": ""}), self.assertRaises(HTTPException):
+            self.configure(self.a, "A")
+        self.assertIsNone(service.settings_for(self.db, self.a.id))
+
+    def test_rejected_credentials_are_not_saved_and_error_hides_secrets(self):
+        body = ExotelSettingsInput(exotel_sid="sidA", api_key="key-A", api_token="token-A")
+        with patch(GET, return_value=Mock(status_code=401)), self.assertRaises(HTTPException) as err:
+            routes.save_settings(body, self.a, User(id=1, role="OWNER", email="o@x.test"), self.db)
+        self.assertNotIn("token-A", err.exception.detail)
+        self.assertIsNone(service.settings_for(self.db, self.a.id))
+
+    def test_testing_unsaved_values_does_not_change_saved_status(self):
+        self.configure(self.a, "A")
+        with patch(GET, return_value=Mock(status_code=401)):
+            result = routes.test_connection(ExotelCredentialsInput(api_token="wrong"), self.a, self.db)
+        self.assertEqual(result["status"], "INVALID")
+        self.assertEqual(service.settings_for(self.db, self.a.id).connection_status, "CONNECTED")
+
+    def test_history_is_tenant_scoped_and_masks_phone(self):
+        self.configure(self.a, "A")
+        with patch(POST, return_value=ok()):
+            self.run_worker(self.a)
+        mine = routes.call_history(gym=self.a, db=self.db)
+        self.assertEqual(mine["usage"]["calls"], 1)
+        self.assertNotIn("919999999999", json.dumps(mine))
+        self.assertEqual(routes.call_history(gym=self.b, db=self.db)["calls"], [])
+
+    def test_staff_cannot_reach_exotel_routes(self):
+        for method in ("GET", "PUT", "POST", "DELETE"):
+            self.assertFalse(app.staff_ok(["view", "add", "payments", "attendance"], method, "/api/exotel"))
+
+
+class RuleTests(Base2):
+    def setUp(self):
+        super().setUp()
+        self.configure(self.a, "A")
+
+    def assert_not_dialled(self, status):
+        with patch(POST) as post:
+            self.run_worker(self.a)
+        post.assert_not_called()
+        self.assertEqual(self.reload(self.ja).status, status)
+
+    def test_disabled(self):
+        service.settings_for(self.db, self.a.id).is_enabled = False
+        self.db.commit()
+        self.assert_not_dialled("SKIPPED")
+
+    def test_opted_out(self):
+        self.ma.opted_out = True
+        self.db.commit()
+        self.assert_not_dialled("SKIPPED")
+
+    def test_outside_hours_stays_queued(self):
+        with patch("gympilot_core.integrations.exotel.service.now", return_value=dt.datetime(2026, 12, 17, 20, 0)):
+            self.assert_not_dialled("PENDING")
+
+    def test_daily_member_limit(self):
+        second = self.job(self.a, self.ma, "2")
+        with patch(POST, return_value=ok()) as post:
+            self.run_worker(self.a)
         post.assert_called_once()
-        self.db.refresh(self.job)
-        self.assertEqual(self.job.status, "DISPATCHED")
-        self.assertEqual(self.job.provider, "exotel:test-call-sid")
-        self.assertEqual(self.job.provider_status, "in-progress")
-        self.assertIsNotNone(self.job.dispatch_started_at)
-        self.assertIsNotNone(self.job.dispatched_at)
-        self.assertIn("StatusCallbackContentType", post.call_args.kwargs["data"])
-        self.assertEqual(post.call_args.kwargs["data"]["StatusCallbackEvents"], "terminal")
-        self.assertIn("token=", post.call_args.kwargs["data"]["StatusCallback"])
+        self.assertEqual(self.reload(second).status, "PENDING")
 
-    def test_second_worker_pass_does_not_dispatch_call_twice(self):
-        response = Mock(status_code=200)
-        response.json.return_value = {"Call": {"Sid": "test-call-sid", "Status": "in-progress"}}
-        with patch.dict(os.environ, self.credentials, clear=False), patch("app.requests.post", return_value=response) as post:
-            self.run_worker()
-            self.run_worker()
+    def test_second_pass_does_not_dial_twice(self):
+        with patch(POST, return_value=ok()) as post:
+            self.run_worker(self.a)
+            self.run_worker(self.a)
         post.assert_called_once()
 
-    def test_exotel_api_failure_retries_without_sensitive_error_details(self):
-        response = Mock(status_code=400)
-        with patch.dict(os.environ, self.credentials, clear=False), patch("app.requests.post", return_value=response):
-            self.run_worker()
+    def test_invalid_credentials_mark_integration_and_stop_dialling(self):
+        second = self.job(self.a, self.ma, "2")
+        with patch(POST, return_value=Mock(status_code=401)) as post:
+            self.run_worker(self.a)
+        post.assert_called_once()
+        self.assertEqual(service.settings_for(self.db, self.a.id).connection_status, "INVALID")
+        self.assertEqual(self.reload(second).status, "SKIPPED")
 
-        self.db.refresh(self.job)
-        self.assertEqual(self.job.status, "RETRYING")
-        self.assertEqual(self.job.tries, 1)
-        self.assertEqual(self.job.provider_status, "dispatch_failed")
-        self.assertNotIn("test-token", self.job.error)
-        self.assertNotIn(self.member.phone, self.job.error)
-
-    def test_retry_limit_stops_repeated_exotel_api_failures(self):
-        self.job.tries = 2
-        self.db.commit()
-        with patch.dict(os.environ, self.credentials, clear=False), patch(
-            "app.requests.post", return_value=Mock(status_code=400)
-        ):
-            self.run_worker()
-        self.db.refresh(self.job)
-        self.assertEqual(self.job.status, "FAILED")
-        self.assertEqual(self.job.tries, 3)
-
-    def test_ambiguous_provider_failure_is_not_retried(self):
-        response = Mock(status_code=503)
-        with patch.dict(os.environ, self.credentials, clear=False), patch("app.requests.post", return_value=response):
-            self.run_worker()
-        self.db.refresh(self.job)
-        self.assertEqual(self.job.status, "FAILED")
-        self.assertEqual(self.job.tries, 0)
-        self.assertEqual(self.job.provider_status, "dispatch_outcome_unknown")
-        self.assertIn("Manual review", self.job.error)
-
-    def test_missing_public_https_callback_prevents_real_call(self):
-        credentials = dict(self.credentials, PUBLIC_URL="http://localhost:8000")
-        with patch.dict(os.environ, credentials, clear=False), patch("app.requests.post") as post:
-            self.run_worker()
-        post.assert_not_called()
-        self.db.refresh(self.job)
-        self.assertEqual(self.job.status, "RETRYING")
-        self.assertIn("HTTPS", self.job.error)
-
-    def test_partial_exotel_credentials_do_not_fall_back_to_mock(self):
-        credentials = {name: "" for name in (
-            "EXOTEL_SID", "EXOTEL_KEY", "EXOTEL_TOKEN", "EXOTEL_CALLER_ID", "EXOTEL_FLOW_URL"
-        )}
-        credentials["EXOTEL_SID"] = "partially-configured"
-        with patch.dict(os.environ, credentials, clear=False), patch("app.requests.post") as post:
-            self.run_worker()
-        post.assert_not_called()
-        self.db.refresh(self.job)
-        self.assertEqual(self.job.status, "RETRYING")
-        self.assertEqual(self.job.provider_status, "dispatch_failed")
-        self.assertNotEqual(self.job.provider, "mock")
-
-    def test_missing_exotel_credentials_use_identified_mock_provider(self):
-        credentials = {name: "" for name in (
-            "EXOTEL_SID", "EXOTEL_KEY", "EXOTEL_TOKEN", "EXOTEL_CALLER_ID", "EXOTEL_FLOW_URL"
-        )}
-        with patch.dict(os.environ, credentials, clear=False), patch("app.requests.post") as post:
-            self.run_worker()
-        post.assert_not_called()
-        self.db.refresh(self.job)
-        self.assertEqual(self.job.status, "SENT")
-        self.assertEqual(self.job.provider, "mock")
-        self.assertEqual(self.job.provider_status, "mock")
-
-    def test_expired_dispatch_claim_is_not_automatically_retried(self):
-        self.job.status = "DISPATCHING"
-        self.job.provider = "exotel-dispatching"
-        self.job.dispatch_started_at = app.now() - timedelta(minutes=16)
-        self.db.commit()
-        with patch("extras.gym_verified", return_value=True), patch("app.requests.post") as post:
-            app.run_jobs(self.db, self.gym)
-        post.assert_not_called()
-        self.db.refresh(self.job)
-        self.assertEqual(self.job.status, "FAILED")
-        self.assertEqual(self.job.provider_status, "dispatch_outcome_unknown")
-
-    def test_manual_retry_rejects_an_unknown_call_outcome(self):
-        self.job.status = "FAILED"
-        self.job.provider_status = "dispatch_outcome_unknown"
-        self.db.commit()
-        with self.assertRaises(HTTPException) as raised:
-            retry_job(self.job.id, self.gym, self.db)
-        self.assertEqual(raised.exception.status_code, 409)
-
-    def test_manual_retry_rejects_already_dispatched_call(self):
-        self.job.status = "DISPATCHED"
-        self.job.provider = "exotel:test-call-sid"
-        self.db.commit()
-        with self.assertRaises(HTTPException) as raised:
-            retry_job(self.job.id, self.gym, self.db)
-        self.assertEqual(raised.exception.status_code, 409)
-
-    def test_completed_callback_marks_sent_and_duplicate_is_idempotent(self):
-        self.job.status = "DISPATCHED"
-        self.job.provider = "exotel:test-call-sid"
-        self.job.tries = 1
-        self.db.commit()
-        first = self.callback("completed")
-        second = self.callback("completed")
-        self.db.refresh(self.job)
-        self.assertEqual(first["status"], "SENT")
-        self.assertTrue(second["duplicate"])
-        self.assertEqual(self.job.status, "SENT")
-        self.assertEqual(self.job.tries, 1)
-        self.assertEqual(self.job.provider_status, "completed")
-
-    def test_failed_busy_and_no_answer_callbacks_schedule_bounded_retries(self):
-        for status in ("failed", "busy", "no-answer"):
-            with self.subTest(status=status):
-                self.job.status = "DISPATCHED"
-                self.job.provider = "exotel:test-call-sid"
-                self.job.tries = 0
+    def test_ambiguous_failures_are_never_retried(self):
+        for failure in ({"return_value": Mock(status_code=503)}, {"side_effect": requests.ReadTimeout()}):
+            with self.subTest(failure=failure):
+                self.ja.status = "PENDING"
+                self.db.query(ExotelCallAttempt).delete()
                 self.db.commit()
-                result = self.callback(status)
-                self.db.refresh(self.job)
-                self.assertEqual(result["status"], "RETRYING")
-                self.assertEqual(self.job.tries, 1)
-                self.assertEqual(self.job.provider_status, status)
-                self.assertGreater(self.job.run_at, app.now())
+                with patch(POST, **failure):
+                    self.run_worker(self.a)
+                self.assertEqual(self.reload(self.ja).status, "FAILED")
+                self.assertEqual(self.ja.provider_status, "dispatch_outcome_unknown")
+        with self.assertRaises(HTTPException):
+            retry_job(self.ja.id, self.a, self.db)
 
-    def test_failed_callback_retry_limit_marks_job_failed(self):
-        self.job.status = "DISPATCHED"
-        self.job.provider = "exotel:test-call-sid"
-        self.job.tries = 2
+    def test_unreachable_provider_retries_with_a_bound(self):
+        with patch(POST, side_effect=requests.ConnectTimeout()):
+            self.run_worker(self.a)
+        self.assertEqual((self.reload(self.ja).status, self.ja.tries), ("RETRYING", 1))
+        self.ja.tries, self.ja.run_at = 2, app.now()
+        self.db.query(ExotelCallAttempt).delete()
         self.db.commit()
-        result = self.callback("busy")
-        self.db.refresh(self.job)
-        self.assertEqual(result["status"], "FAILED")
-        self.assertEqual(self.job.tries, 2)
+        with patch(POST, side_effect=requests.ConnectTimeout()):
+            self.run_worker(self.a)
+        self.assertEqual(self.reload(self.ja).status, "FAILED")
 
-    def test_duplicate_failure_callback_does_not_add_retry(self):
-        self.job.status = "DISPATCHED"
-        self.job.provider = "exotel:test-call-sid"
-        self.job.tries = 0
-        self.db.commit()
-        self.callback("no-answer")
-        duplicate = self.callback("no-answer")
-        self.db.refresh(self.job)
-        self.assertTrue(duplicate["duplicate"])
-        self.assertEqual(self.job.tries, 1)
-        self.assertEqual(self.job.status, "RETRYING")
+    def test_http_callback_url_blocks_dialling(self):
+        with patch.dict(os.environ, {"PUBLIC_URL": "http://localhost"}), patch(POST) as post:
+            self.run_worker(self.a)
+        post.assert_not_called()
 
-    def test_unknown_call_sid_returns_not_found(self):
-        self.job.status = "DISPATCHED"
-        self.job.provider = "exotel:test-call-sid"
-        self.db.commit()
-        with patch.dict(os.environ, {"EXOTEL_WEBHOOK_SECRET": "test-webhook-secret"}, clear=False):
-            token = app.exotel_callback_token(self.job.id)
-            request = self.request(self.job.id, "unknown-sid", "completed", token=token)
-            with self.assertRaises(HTTPException) as raised:
-                asyncio.run(extras.call_hook(request, self.db))
-        self.assertEqual(raised.exception.status_code, 404)
 
-    def test_invalid_callback_token_is_rejected(self):
-        self.job.status = "DISPATCHED"
-        self.job.provider = "exotel:test-call-sid"
-        self.db.commit()
-        request = self.request(self.job.id, "test-call-sid", "completed", token=f"{self.job.id}.1.invalid")
-        with patch.dict(os.environ, {"EXOTEL_WEBHOOK_SECRET": "test-webhook-secret"}, clear=False):
-            with self.assertRaises(HTTPException) as raised:
-                asyncio.run(extras.call_hook(request, self.db))
-        self.assertEqual(raised.exception.status_code, 403)
+class CallbackTests(Base2):
+    def setUp(self):
+        super().setUp()
+        self.configure(self.a, "A")
+        with patch(POST, return_value=ok()) as post:
+            self.run_worker(self.a)
+        self.url = post.call_args.kwargs["data"]["StatusCallback"]
 
-    def test_invalid_shared_webhook_secret_is_rejected(self):
-        self.job.status = "DISPATCHED"
-        self.job.provider = "exotel:test-call-sid"
-        self.db.commit()
-        request = self.request(self.job.id, "test-call-sid", "completed", legacy_secret="wrong-secret")
-        with patch.dict(os.environ, {"EXOTEL_WEBHOOK_SECRET": "test-webhook-secret"}, clear=False):
-            with self.assertRaises(HTTPException) as raised:
-                asyncio.run(extras.call_hook(request, self.db))
-        self.assertEqual(raised.exception.status_code, 403)
+    def test_dispatch_url_carries_a_valid_token(self):
+        token = parse_qs(urlsplit(self.url).query)["token"][0]
+        self.assertTrue(service.valid_callback_token(token, self.ja.id))
 
-    def test_multipart_terminal_callback_payload_is_supported(self):
-        self.job.status = "DISPATCHED"
-        self.job.provider = "exotel:test-call-sid"
-        self.db.commit()
-        with patch.dict(os.environ, {"EXOTEL_WEBHOOK_SECRET": "test-webhook-secret"}, clear=False):
-            token = app.exotel_callback_token(self.job.id)
-            request = self.request(
-                self.job.id,
-                "test-call-sid",
-                "completed",
-                token=token,
-                content_type="multipart/form-data",
-            )
-            result = asyncio.run(extras.call_hook(request, self.db))
-        self.assertEqual(result["status"], "SENT")
+    def test_completed_is_idempotent_and_recorded(self):
+        self.assertEqual(self.callback(self.ja, "completed")["status"], "SENT")
+        self.assertTrue(self.callback(self.ja, "completed")["duplicate"])
+        attempt = self.db.scalar(select(ExotelCallAttempt))
+        self.assertEqual((attempt.status, attempt.duration), ("completed", 12))
 
-    def test_legacy_secret_callback_remains_compatible_during_rollout(self):
-        self.job.status = "DISPATCHED"
-        self.job.provider = "exotel:test-call-sid"
-        self.db.commit()
-        request = self.request(self.job.id, "test-call-sid", "completed", legacy_secret="test-webhook-secret")
-        with patch.dict(os.environ, {"EXOTEL_WEBHOOK_SECRET": "test-webhook-secret"}, clear=False):
-            result = asyncio.run(extras.call_hook(request, self.db))
-        self.assertEqual(result["status"], "SENT")
+    def test_busy_schedules_one_retry(self):
+        self.callback(self.ja, "busy")
+        self.assertTrue(self.callback(self.ja, "busy")["duplicate"])
+        self.assertEqual((self.reload(self.ja).status, self.ja.tries), ("RETRYING", 1))
 
-    def test_n8n_still_dispatches_whatsapp_jobs_only(self):
-        self.job.kind = "WA"
+    def test_retry_limit(self):
+        self.ja.tries = 2
         self.db.commit()
-        response = Mock()
-        with patch.dict(os.environ, self.credentials, clear=False), patch("extras.wa_cfg", return_value=None), patch("app._post", return_value=response) as post:
-            self.run_worker()
-        post.assert_called_once()
-        self.db.refresh(self.job)
-        self.assertEqual(self.job.status, "DISPATCHED")
-        self.assertEqual(self.job.provider, "n8n")
-        self.assertEqual(post.call_args.args[0], self.credentials["N8N_WEBHOOK_URL"])
+        self.assertEqual(self.callback(self.ja, "no-answer")["status"], "FAILED")
 
-    def test_n8n_callback_contract_is_preserved_for_whatsapp(self):
-        self.job.kind = "WA"
-        self.job.status = "DISPATCHED"
-        self.job.provider = "n8n"
-        self.db.commit()
-        scope = {
-            "type": "http",
-            "asgi": {"version": "3.0"},
-            "http_version": "1.1",
-            "method": "POST",
-            "scheme": "https",
-            "path": "/api/n8n/callback",
-            "raw_path": b"/api/n8n/callback",
-            "query_string": b"",
-            "headers": [(b"x-gympilot-secret", b"test-n8n-secret")],
-            "client": ("127.0.0.1", 12345),
-            "server": ("gym.example.test", 443),
-        }
-        request = Request(scope)
-        with patch.dict(os.environ, {"N8N_SECRET": "test-n8n-secret"}, clear=False):
-            result = extras.n8n_cb(
-                N8nJobCallback(job_id=self.job.id, status="SENT", provider_id="wa-message-id"),
-                request,
-                self.db,
-            )
-        self.db.refresh(self.job)
-        self.assertTrue(result["ok"])
-        self.assertEqual(self.job.status, "SENT")
-        self.assertEqual(self.job.provider, "n8n:wa-message-id")
+    def test_another_gyms_token_cannot_update_this_call(self):
+        for token, code in ((service.callback_token(self.jb.id), 404), (f"{self.ja.id}.1.bad", 403), ("", 403)):
+            with self.assertRaises(HTTPException) as err:
+                self.callback(self.ja, "completed", token=token)
+            self.assertEqual(err.exception.status_code, code)
+        self.assertEqual(self.reload(self.ja).status, "DISPATCHED")
 
 
 if __name__ == "__main__":

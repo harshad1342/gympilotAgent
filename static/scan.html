@@ -1,18 +1,47 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#126b62"><title>Gym check-in · GymPilot</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b0c0f"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23ff5a1f'/%3E%3Cpath d='M6.5 8v8M17.5 8v8M4 10v4M20 10v4M6.5 12h11' stroke='%230b0c0f' stroke-width='2' stroke-linecap='round' fill='none'/%3E%3C/svg%3E"><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=Barlow:wght@400;500;600;700&display=swap"><title>Gym check-in · GymPilot</title>
 <style>
-:root{--green:#126b62;--dark:#113f3d;--lime:#d8f36a;--paper:#eef4f1;--ink:#172b3a;--muted:#75838a;--line:#dce7e1}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:var(--dark);color:white;font:15px/1.5 Inter,system-ui,sans-serif;display:grid;place-items:center;padding:24px}.wrap{width:min(100%,520px)}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:25px}.brand{font-weight:850;font-size:19px;letter-spacing:-.4px}.brand span{color:var(--lime)}.open{font-size:11px;text-transform:uppercase;letter-spacing:.11em;color:var(--lime)}.card{background:var(--paper);color:var(--ink);border-radius:24px;padding:clamp(23px,6vw,42px);box-shadow:0 25px 80px #061f1d55}.eyebrow{color:var(--green);font-size:11px;font-weight:800;letter-spacing:.13em}.card h1{font-size:33px;line-height:1.04;letter-spacing:-1.6px;margin:9px 0}.card p{color:var(--muted)}.steps{display:flex;gap:8px;margin:22px 0}.step{height:4px;flex:1;background:#d9e3de;border-radius:4px}.step.active{background:var(--green)}input,button{width:100%;padding:14px;border:1px solid var(--line);border-radius:10px;font:inherit;margin:5px 0}input{background:#fff;color:var(--ink)}input:focus{outline:2px solid #a6d7ce}button{background:var(--green);color:white;border-color:var(--green);font-weight:750;cursor:pointer}button:disabled{opacity:.55}.member{border-radius:14px;padding:16px;background:white;margin:18px 0}.member b{display:block;font-size:21px}.state{display:inline-block;background:var(--lime);padding:4px 9px;border-radius:99px;color:var(--dark);font-size:11px;font-weight:800;margin-bottom:7px}.expired{background:#ffe0dc;color:#9e3f36}.notice{min-height:24px;color:var(--green);font-weight:650}footer{text-align:center;color:#8da9a0;font-size:12px;margin:18px}
+:root{color-scheme:dark;--bg:#0b0c0f;--panel:#14161b;--panel-2:#1b1e25;--line:#272b34;--ink:#f1f3f6;--muted:#8e97a6;--accent:#ff5a1f;--accent-ink:#0b0c0f;--accent-text:#ff8a5c;--volt:#c8ff2e;--red:#ff4d5e;--display:"Barlow Condensed","Oswald","Arial Narrow",Impact,sans-serif;--body:"Barlow",Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:var(--bg);background-image:radial-gradient(700px 380px at 50% -60px,#ff5a1f22,transparent 70%);color:var(--ink);font:16px/1.5 var(--body);display:grid;place-items:center;padding:20px}
+.wrap{width:min(100%,480px)}
+header{display:flex;justify-content:space-between;align-items:center;margin-bottom:22px}
+.brand{display:flex;align-items:center;gap:10px;font:800 24px var(--display);letter-spacing:.05em}
+.brand i{width:34px;height:34px;border-radius:9px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center}
+.brand em{font-style:normal;color:var(--accent)}
+.open{font-size:11px;text-transform:uppercase;letter-spacing:.14em;color:var(--accent-text);font-weight:700}
+.card{background:var(--panel);border:1px solid var(--line);border-top:4px solid var(--accent);border-radius:18px;padding:clamp(22px,6vw,38px)}
+.eyebrow{color:var(--accent-text);font-size:11px;font-weight:700;letter-spacing:.15em}
+.card h1{font:800 clamp(46px,13vw,64px)/.92 var(--display);text-transform:uppercase;margin:10px 0 8px}
+.card h1 em{font-style:normal;color:var(--accent)}
+.card p{color:var(--muted);margin:0}
+.steps{display:flex;gap:8px;margin:22px 0 18px}
+.step{height:5px;flex:1;background:#2a2f39;border-radius:4px;transition:background .25s}.step.active{background:var(--accent)}
+input,button{width:100%;padding:15px;border:1px solid #2c313c;border-radius:12px;font:inherit;margin:6px 0}
+input{background:#0f1115;color:var(--ink);font-size:18px}input::placeholder{color:#5f6775}input:focus{outline:2px solid var(--accent);border-color:var(--accent)}
+button{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font:800 20px var(--display);letter-spacing:.08em;text-transform:uppercase;cursor:pointer;padding:15px}
+button:hover{filter:brightness(1.1)}button:disabled{opacity:.5;cursor:default}
+.member{border-radius:14px;padding:16px;background:var(--panel-2);border:1px solid var(--line);margin:18px 0}
+.member b{display:block;font:700 30px var(--display);text-transform:uppercase;letter-spacing:.02em}
+.member span:last-child{color:var(--muted)}
+.state{display:inline-block;background:#c8ff2e1c;color:var(--volt);padding:4px 10px;border-radius:99px;font-size:11px;font-weight:700;letter-spacing:.08em;margin-bottom:8px}
+.state.expired{background:#ff4d5e22;color:#ff8791}
+.notice{min-height:24px;color:var(--volt);font-weight:600;margin-top:12px}
+.done{text-align:center;padding:10px 0 4px}.done svg{width:74px;height:74px;color:var(--volt)}.done b{display:block;font:800 36px var(--display);text-transform:uppercase;margin-top:6px}
+footer{text-align:center;color:#5f6775;font-size:12px;margin:18px}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style></head>
-<body><main class="wrap"><header><div class="brand">Gym<span>Pilot</span></div><div class="open">Member check-in</div></header><section class="card"><span class="eyebrow">WELCOME TO YOUR WORKOUT</span><h1>Quick check-in.</h1><p>Verify your registered mobile, then approve today's attendance.</p><div class="steps"><i id="s1" class="step active"></i><i id="s2" class="step"></i><i id="s3" class="step"></i></div>
+<body><main class="wrap"><header><div class="brand"><i><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6.5 6.5v11M17.5 6.5v11M3.5 9v6M20.5 9v6M6.5 12h11"/></svg></i><span>GYM<em>PILOT</em></span></div><div class="open">Member check-in</div></header><section class="card"><span class="eyebrow">WELCOME TO YOUR WORKOUT</span><h1>Quick <em>check-in.</em></h1><p>Verify your registered mobile, then approve today's attendance.</p><div class="steps"><i id="s1" class="step active"></i><i id="s2" class="step"></i><i id="s3" class="step"></i></div>
 <div id="phoneStep"><input id="phone" inputmode="tel" autocomplete="tel" placeholder="Registered mobile number"><button id="sendOtp">Send one-time code</button></div>
 <div id="otpStep" hidden><input id="otp" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code"><button id="verify">Verify mobile</button></div>
 <div id="approveStep" hidden><div class="member" id="member"></div><button id="approve">Approve attendance</button></div>
+<div id="doneStep" class="done" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg><b>You're checked in</b></div>
 <p id="notice" class="notice" role="status" aria-live="polite"></p></section><footer>Secure verification · GymPilot member services</footer></main>
 <script>
 const token=location.pathname.split("/").pop(),$=id=>document.getElementById(id);let session="";
 async function call(action,body){const response=await fetch(`/api/scan/${encodeURIComponent(token)}/${action}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}),data=await response.json().catch(()=>({}));if(!response.ok)throw new Error(data.detail||"Request failed");return data}
 $("sendOtp").addEventListener("click",async()=>{try{const d=await call("otp",{phone:$("phone").value.trim()});$("phoneStep").hidden=true;$("otpStep").hidden=false;$("s2").classList.add("active");$("notice").textContent=d.otp?"Development code: "+d.otp:"A one-time code has been sent to your mobile."}catch(error){$("notice").textContent=error.message}});
 $("verify").addEventListener("click",async()=>{try{const d=await call("verify",{phone:$("phone").value.trim(),otp:$("otp").value.trim()});session=d.session;$("otpStep").hidden=true;$("approveStep").hidden=false;$("s3").classList.add("active");$("member").innerHTML=`<span class="state ${d.active?"":"expired"}">${d.active?"MEMBERSHIP ACTIVE":"MEMBERSHIP EXPIRED"}</span><b>${safe(d.name)}</b><span>${safe(d.active?"Valid through "+d.expiry:"Expired on "+d.expiry)}</span>`;$("notice").textContent="Mobile verified. Confirm to record today's visit."}catch(error){$("notice").textContent=error.message}});
-$("approve").addEventListener("click",async()=>{try{await call("approve",{session});$("approve").disabled=true;$("notice").textContent="Attendance recorded. Have a great workout!";}catch(error){$("notice").textContent=error.message}});
+$("approve").addEventListener("click",async()=>{try{await call("approve",{session});$("approve").disabled=true;$("approveStep").hidden=true;$("doneStep").hidden=false;$("notice").textContent="Attendance recorded. Have a great workout!";}catch(error){$("notice").textContent=error.message}});
 function safe(value){const node=document.createElement("span");node.textContent=value??"";return node.innerHTML}
 </script></body></html>

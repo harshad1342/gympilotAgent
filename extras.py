@@ -1,13 +1,18 @@
 import os,io,re,csv,json,hmac,base64,struct,hashlib,secrets,time,datetime as dt,requests
-from fastapi import APIRouter,BackgroundTasks,Depends,File,Form,HTTPException,Request,UploadFile
+from pydantic import BaseModel,Field
+from fastapi import APIRouter,Depends,File,Form,HTTPException,Request,UploadFile
 from fastapi.responses import FileResponse,Response
-from sqlalchemy import func,select,or_
-from app import owner,master,platform_owner,PLANS,PLATFORM_ROLES,IST,add_months,today,now,phone_of,sign,send_wa,emit,mask,queue,notify,hp,throttle,cur,SECRET,site_url,date_range,valid_exotel_callback_token
+from sqlalchemy import delete,func,select,or_,update
+from app import owner,master,platform_owner,PLANS,PLATFORM_ROLES,IST,add_months,today,now,phone_of,sign,send_wa,mask,queue,wa_post,notify,hp,throttle,cur,SECRET,site_url,date_range
+from gympilot_core import daily_report, reminders, runtime
 from gympilot_core.audit import record_audit
 from gympilot_core.database import get_db,SL
-from gympilot_core.models import User,Gym,Member,Payment,Attendance,Job,StaffPerm,PlatformStaffPerm,Notif,Enq,Qr,Otp,SubPlan,GymSub,Sheet,Branch,MemberBranch,ResetTok,UserMfa,EV,MReport,GymWA,SupportTicket,SupportTicketMessage,GymProfile,AnnualPlanPrice,SubscriptionPayment,AuditLog,GymMemberTicket,GymMemberTicketMessage,IntegrationEvent
-from gympilot_core.schemas import PlanCreate,SubscriptionActivation,SubscriptionCheckout,MemberImport,PublicJoin,EnquiryApproval,PhoneInput,OtpVerification,ScanApproval,SheetConfig,SupportTicketCreate,SupportTicketReply,SupportTicketUpdate,GymMemberTicketCreate,GymMemberTicketReply,GymMemberTicketStatus,N8nJobCallback,N8nEventIn,N8nOptOut,StaffCreate,PlatformStaffCreate,BranchCreate,BranchAssignment,PasswordResetRequest,PasswordReset,MemberOtpRequest,MemberOtpVerify,MfaCode,EmailVerification,AssistantQuestion,MonthlyReportRequest,WhatsAppConfig,GymProfileUpdate
+from gympilot_core.models import User,Gym,Member,Payment,Attendance,Job,StaffPerm,PlatformStaffPerm,Notif,Qr,Otp,SubPlan,GymSub,Branch,MemberBranch,ResetTok,UserMfa,EV,MReport,GymWA,GymMail,OwnerWaReport,SupportTicket,SupportTicketMessage,GymProfile,AnnualPlanPrice,SubscriptionPayment,AuditLog,GymMemberTicket,GymMemberTicketMessage,IntegrationEvent,DailyReport,GymPhoto
+from gympilot_core.schemas import PlanCreate,PlanUpdate,SubscriptionActivation,GymActivation,PlanRequest,SubscriptionCheckout,MemberImport,PhoneInput,OtpVerification,ScanApproval,SupportTicketCreate,SupportTicketReply,SupportTicketUpdate,GymMemberTicketCreate,GymMemberTicketReply,GymMemberTicketStatus,StaffCreate,PlatformStaffCreate,BranchCreate,BranchAssignment,PasswordResetRequest,PasswordReset,MemberOtpRequest,MemberOtpVerify,MfaCode,EmailVerification,AssistantQuestion,MonthlyReportRequest,WhatsAppConfig,ReportMailConfig,GymProfileUpdate
 router=APIRouter();pages=APIRouter();ST=os.path.join(os.path.dirname(__file__),"static");_h={}
+def otp_mock():
+    """OTPs are echoed to the browser only in local development (SQLite) or when explicitly enabled."""
+    return os.getenv("OTP_MOCK","1" if (os.getenv("DATABASE_URL") or "sqlite").startswith("sqlite") else "0")=="1"
 def rl(k,n,sec):
     t=time.time();l=[x for x in _h.get(k,[]) if t-x<sec]
     if len(l)>=n:raise HTTPException(429,"Too many attempts, try later")
@@ -18,46 +23,101 @@ def new_member(db,gid,name,ph,plan,amt,cw,cc,jd=None):
     db.add(m);db.flush();queue(db,g,m,"WELCOME",f"Welcome to {g.name}, {name.split()[0]}! Your membership is valid till {m.expiry}.")
     if amt:db.add(Payment(gym_id=gid,member_id=m.id,amount=amt,paid_on=jd,method="cash"))
     return m
-# ---- subscriptions ----
-def sub_of(db,gid):
+PLAN_MONTHS={"monthly":1,"yearly":12}   # a plan is sold for exactly one billing cycle
+def seed_plans(db):
+    """Default plans (editable by the platform admin) so a new install has something to sell:
+    one Monthly plan and one Yearly plan."""
+    if db.scalar(select(SubPlan.id)):return
+    for name,cycle,price in(("Monthly","monthly",999),("Yearly","yearly",9990)):   # unlimited members on both
+        db.add(SubPlan(name=name,price=price,member_limit=0,billing_cycle=cycle))
+    db.commit()
+def convert_plans_to_cycles(db):
+    """v9 clean-up (idempotent). Older plans carried a monthly price AND an optional yearly price.
+    A plan that has a yearly price becomes a YEARLY plan priced at that yearly amount; a plan without one stays MONTHLY.
+    The old values are written to the audit log. Returns how many plans were converted."""
+    n=0
+    for ap in list(db.scalars(select(AnnualPlanPrice))):
+        plan=db.get(SubPlan,ap.plan_id)
+        if plan and ap.price>0:
+            before={"monthly_price":plan.price,"yearly_price":ap.price,"billing_cycle":plan.billing_cycle or "monthly"}
+            plan.billing_cycle="yearly";plan.price=ap.price;n+=1
+            record_audit(db,actor_role="SYSTEM",action="PLAN_CONVERTED",entity="subscription_plan",entity_id=plan.id,before=before,
+                         after={"name":plan.name,"billing_cycle":"yearly","price":plan.price})
+        db.delete(ap)
+    db.commit();return n
+# ---- subscriptions (v8: no free trial, unlimited members) ----
+# A gym has a GymSub row only after a plan was paid for (or granted by the platform owner). No row = "NO_PLAN":
+# the workspace stays frozen until the first plan is bought. Plans differ by price only; there is no member limit.
+# status: NO_PLAN (never bought), ACTIVE (ends today or later), EXPIRED (ended; platform frozen, data kept).
+RENEWAL_BANNER_DAYS=6   # owners see a renewal banner every day from 6 days before the plan ends until it ends
+FROZEN_MESSAGE="This gym's GymPilot access is paused because its plan has expired. Please ask the gym to renew."
+def sub_of(db,gid,create=False):
+    """The gym's subscription row. Without one a transient, already-ended NO_PLAN record is returned (not saved)."""
     s=db.scalar(select(GymSub).where(GymSub.gym_id==gid))
-    if not s:s=GymSub(gym_id=gid,ends=today()+dt.timedelta(days=14));db.add(s);db.commit()   # 14-day trial
+    if s:return s
+    s=GymSub(gym_id=gid,plan_id=None,ends=today()-dt.timedelta(days=1))
+    if create:db.add(s);db.flush()
     return s
-def check_limit(db,g,n=1):
-    s=sub_of(db,g.id)
-    if s.ends<today():raise HTTPException(402,"Subscription expired. Data is safe; renew to add members.")
-    p=db.get(SubPlan,s.plan_id) if s.plan_id else None;lim=p.member_limit if p else 50
-    if db.query(Member).filter(Member.gym_id==g.id).count()+n>lim:raise HTTPException(402,f"Member limit {lim} reached. Upgrade plan.")
+def plan_state(db,gid):
+    """(subscription, status, days_left). days_left is negative once the plan has ended."""
+    s=sub_of(db,gid);left=(s.ends-today()).days
+    return s,("NO_PLAN" if not s.plan_id else "ACTIVE" if left>=0 else "EXPIRED"),left
+def gym_frozen(db,gid):return plan_state(db,gid)[1]!="ACTIVE"
+def require_active_plan(db,g):
+    if gym_frozen(db,g.id):raise HTTPException(402,"PLAN_EXPIRED")
+def purge_free_trials(db):
+    """Idempotent clean-up for the v8 business rules. Returns (trial rows deleted, plans made unlimited)."""
+    trials=db.execute(delete(GymSub).where(GymSub.plan_id.is_(None))).rowcount or 0
+    limited=db.execute(update(SubPlan).where(SubPlan.member_limit!=0).values(member_limit=0)).rowcount or 0
+    db.commit();return trials,limited
 def activate(db,gid,pid,months):
-    s=sub_of(db,gid);s.plan_id=pid;s.ends=add_months(max(s.ends,today()),months)
-def yearly_price(db,plan_id):
-    return db.scalar(select(AnnualPlanPrice.price).where(AnnualPlanPrice.plan_id==plan_id)) or 0
+    s=sub_of(db,gid,create=True)
+    base=max(s.ends,today()) if s.plan_id else today()   # a legacy trial end date is never carried into a paid term
+    s.plan_id=pid;s.ends=add_months(base,months)
+def plan_view(db,x):
+    cycle=x.billing_cycle or "monthly";months=PLAN_MONTHS.get(cycle,1)
+    return {"id":x.id,"name":x.name,"billing_cycle":cycle,"price":x.price,"months":months,"per_month":round(x.price/months),
+            "monthly_price":x.price if cycle=="monthly" else 0,"yearly_price":x.price if cycle=="yearly" else 0,   # kept for older clients
+            "unlimited_members":True}
+def plan_list(db):return db.scalars(select(SubPlan).order_by(SubPlan.billing_cycle,SubPlan.price,SubPlan.id))   # monthly first
 @router.get("/subscription")
-def mysub(start_date:dt.date|None=None,end_date:dt.date|None=None,g=Depends(owner),db=Depends(get_db)):
-    s=sub_of(db,g.id);p=db.get(SubPlan,s.plan_id) if s.plan_id else None
+def mysub(start_date:dt.date|None=None,end_date:dt.date|None=None,g=Depends(owner),db=Depends(get_db),req:Request=None):
+    s,status,left=plan_state(db,g.id);p=db.get(SubPlan,s.plan_id) if s.plan_id else None
     latest=db.scalar(select(SubscriptionPayment).where(SubscriptionPayment.gym_id==g.id).order_by(SubscriptionPayment.id.desc()))
     start,end=date_range(start_date,end_date);conditions=[SubscriptionPayment.gym_id==g.id]
     if start:conditions.append(SubscriptionPayment.created_at>=dt.datetime.combine(start,dt.time.min)-IST)
     if end:conditions.append(SubscriptionPayment.created_at<dt.datetime.combine(end+dt.timedelta(days=1),dt.time.min)-IST)
     payments=list(db.scalars(select(SubscriptionPayment).where(*conditions).order_by(SubscriptionPayment.id.desc()).limit(100)))
-    return {"plan":p.name if p else "Trial","status":"EXPIRED" if s.ends<today() else "ACTIVE","ends":str(s.ends),"limit":p.member_limit if p else 50,
-      "used":db.query(Member).filter(Member.gym_id==g.id).count(),"razorpay_enabled":bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET")),
+    return {"gym":g.name,"public_id":g.public_id,"plan":p.name if p else "No plan","status":status,"locked":status!="ACTIVE","ends":str(s.ends) if s.plan_id else "",
+      "unlimited_members":True,"used":db.query(Member).filter(Member.gym_id==g.id).count(),"razorpay_enabled":payment_mode(req)!="off","payment_mode":payment_mode(req),
       "latest_payment":{"status":latest.status,"billing_cycle":latest.billing_cycle,"created_at":latest.created_at.isoformat()} if latest else None,
+      "days_left":left if s.plan_id else None,"banner_days":RENEWAL_BANNER_DAYS,"support_contact":os.getenv("SUPPORT_CONTACT",""),
       "payments":[{"status":x.status,"billing_cycle":x.billing_cycle,"amount":x.amount_paise//100,
                    "created_at":x.created_at.isoformat()} for x in payments],
-      "plans":[{"id":x.id,"name":x.name,"price":x.price,"monthly_price":x.price,"yearly_price":yearly_price(db,x.id),"member_limit":x.member_limit} for x in db.scalars(select(SubPlan))]}
+      "plans":[plan_view(db,x) for x in plan_list(db)],"plan_cycle":(p.billing_cycle or "monthly") if p else ""}
 @router.post("/admin/plans")
 def newplan(b:PlanCreate,usr=Depends(master),db=Depends(get_db)):
     name=b.name.strip()
     if not name:raise HTTPException(400,"Plan name is required")
-    if b.price<1 or b.yearly_price<0 or b.member_limit<1:raise HTTPException(400,"Prices and member limit must be positive")
-    plan=SubPlan(name=name,price=b.price,member_limit=b.member_limit);db.add(plan);db.flush()
-    if b.yearly_price:db.add(AnnualPlanPrice(plan_id=plan.id,price=b.yearly_price))
+    if db.scalar(select(SubPlan.id).where(SubPlan.billing_cycle==b.billing_cycle)):
+        raise HTTPException(409,f"A {b.billing_cycle} plan already exists. GymPilot sells one monthly and one yearly plan: edit the existing one.")
+    plan=SubPlan(name=name,price=b.price,member_limit=0,billing_cycle=b.billing_cycle);db.add(plan);db.flush()   # member_limit 0 = unlimited (legacy column)
     record_audit(db,actor=usr,action="PLAN_CREATED",entity="subscription_plan",entity_id=plan.id,
-                 after={"name":plan.name,"monthly_price":plan.price,"yearly_price":b.yearly_price,"member_limit":plan.member_limit})
-    db.commit();return {"ok":True}
+                 after={"name":plan.name,"billing_cycle":plan.billing_cycle,"price":plan.price})
+    db.commit();return plan_view(db,plan)
+@router.put("/admin/plans/{pid}")
+def update_plan(pid:int,b:PlanUpdate,usr=Depends(master),db=Depends(get_db)):
+    plan=db.get(SubPlan,pid)
+    if not plan:raise HTTPException(404,"Plan not found")
+    name=b.name.strip()
+    if not name:raise HTTPException(400,"Plan name is required")
+    before={"name":plan.name,"price":plan.price};plan.name=name;plan.price=b.price
+    after={"name":plan.name,"price":plan.price}
+    if before!=after:
+        record_audit(db,actor=usr,action="PLAN_UPDATED",entity="subscription_plan",entity_id=pid,before=before,after={**after,"billing_cycle":plan.billing_cycle})
+    db.commit();return plan_view(db,plan)
 @router.get("/admin/plans")
-def plans(_=Depends(master),db=Depends(get_db)):return [{"id":x.id,"name":x.name,"price":x.price,"monthly_price":x.price,"yearly_price":yearly_price(db,x.id),"member_limit":x.member_limit} for x in db.scalars(select(SubPlan))]
+def plans(_=Depends(master),db=Depends(get_db)):return [plan_view(db,x) for x in plan_list(db)]
 
 @router.post("/admin/staff")
 def create_platform_staff(b:PlatformStaffCreate,usr=Depends(platform_owner),db=Depends(get_db)):
@@ -90,55 +150,142 @@ def delete_platform_staff(uid:int,usr=Depends(platform_owner),db=Depends(get_db)
     db.delete(access);db.delete(staff);db.commit()
     return {"ok":True}
 
+def resolve_gym(db,ref):
+    """The gym for a public Gym ID. 'GYM-10003', 'gym 10003' and a bare '10003' all mean GYM-10003.
+    The internal database row number is deliberately NOT accepted."""
+    raw=(ref or "").strip();t=re.sub(r"[\s_]+","-",raw.upper())
+    if t.isdigit():t="GYM-"+t
+    t=re.sub(r"^GYM-?(\d+)$",r"GYM-\1",t)
+    gym=db.scalar(select(Gym).where(Gym.public_id==t))
+    if not gym:raise HTTPException(404,f"No gym found with ID {raw or '(empty)'}. Enter the Gym ID shown on the gym's profile, for example GYM-10003.")
+    return gym
+def grant_plan(db,usr,gym,plan,months=None):
+    """Activate or extend a gym's plan by hand. Default length is the plan's own period (1 month or 12 months)."""
+    months=months or PLAN_MONTHS.get(plan.billing_cycle or "monthly",1)
+    old=db.scalar(select(GymSub).where(GymSub.gym_id==gym.id))
+    before={"plan_id":old.plan_id,"ends":str(old.ends)} if old else {}
+    activate(db,gym.id,plan.id,months)
+    sub=db.scalar(select(GymSub).where(GymSub.gym_id==gym.id))
+    record_audit(db,actor=usr,gym_id=gym.id,action="SUBSCRIPTION_ACTIVATED",entity="gym_subscription",entity_id=sub.id,
+                 before=before,after={"plan_id":sub.plan_id,"ends":str(sub.ends),"months":months,"public_id":gym.public_id})
+    db.commit()
+    return {"ok":True,"gym":gym.name,"public_id":gym.public_id,"plan":plan.name,"billing_cycle":plan.billing_cycle or "monthly","months":months,"ends":str(sub.ends)}
+@router.post("/admin/subscribe")
+def subscribe_by_gym_id(b:GymActivation,usr=Depends(master),db=Depends(get_db)):
+    gym=resolve_gym(db,b.gym_id);plan=db.get(SubPlan,b.plan_id)
+    if not plan:raise HTTPException(404,"Plan not found")
+    return grant_plan(db,usr,gym,plan,b.months)
 @router.post("/admin/gyms/{gid}/subscribe")
 def subscribe(gid:int,b:SubscriptionActivation,usr=Depends(master),db=Depends(get_db)):
-    if not db.get(SubPlan,b.plan_id) or not db.get(Gym,gid):raise HTTPException(404)
-    old=db.scalar(select(GymSub).where(GymSub.gym_id==gid))
-    before={"plan_id":old.plan_id,"ends":str(old.ends)} if old else {}
-    activate(db,gid,b.plan_id,b.months)
-    sub=db.scalar(select(GymSub).where(GymSub.gym_id==gid))
-    record_audit(db,actor=usr,gym_id=gid,action="SUBSCRIPTION_ACTIVATED",entity="gym_subscription",entity_id=sub.id,
-                 before=before,after={"plan_id":sub.plan_id,"ends":str(sub.ends),"months":b.months})
-    db.commit();return {"ok":True}
+    plan=db.get(SubPlan,b.plan_id);gym=db.get(Gym,gid)
+    if not plan or not gym:raise HTTPException(404)
+    return grant_plan(db,usr,gym,plan,b.months)
+RZP="https://api.razorpay.com/v1"
+def payment_mode(req):
+    """'simulated' on a local/dev run (no real money moves, whatever keys are set), 'razorpay' when deployed with keys, else 'off'."""
+    if runtime.is_local(req):return "simulated"
+    return "razorpay" if os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET") else "off"
+def rzp_keys():
+    k,sec=os.getenv("RAZORPAY_KEY_ID",""),os.getenv("RAZORPAY_KEY_SECRET","")
+    if not k or not sec:raise HTTPException(503,"Razorpay checkout is not configured")
+    return k,sec
+def rzp_call(method,path,**kw):
+    k,sec=rzp_keys()
+    try:
+        r=requests.request(method,RZP+path,auth=(k,sec),timeout=20,**kw);r.raise_for_status();return r.json()
+    except (requests.RequestException,ValueError):return None
+def settle(db,payment,rzp_payment_id,amount_paise):
+    """Mark one subscription payment PAID exactly once and extend the term. False when it must not be applied."""
+    if amount_paise!=payment.amount_paise:
+        record_audit(db,actor_role="SYSTEM",gym_id=payment.gym_id,action="SUBSCRIPTION_PAYMENT_AMOUNT_MISMATCH",entity="subscription_payment",entity_id=payment.id,after={"expected":payment.amount_paise,"received":amount_paise})
+        db.commit();return False
+    claimed=db.execute(update(SubscriptionPayment).where(SubscriptionPayment.id==payment.id,SubscriptionPayment.status!="PAID")
+        .values(status="PAID",gateway_payment_id=rzp_payment_id or "",paid_at=now())).rowcount
+    if not claimed:db.rollback();return True   # already settled by the other path (browser verify or webhook)
+    activate(db,payment.gym_id,payment.plan_id,payment.months)
+    record_audit(db,actor_role="SYSTEM",gym_id=payment.gym_id,action="SUBSCRIPTION_PAYMENT_CAPTURED",entity="subscription_payment",entity_id=payment.id,
+                 after={"plan_id":payment.plan_id,"cycle":payment.billing_cycle,"amount_paise":payment.amount_paise})
+    notify(db,payment.gym_id,"Payment received. Your GymPilot plan is active.","INFO")
+    db.commit();return True
 @router.post("/subscription/checkout")
-def subscription_checkout(request:Request,b:SubscriptionCheckout,g=Depends(owner),usr=Depends(cur),db=Depends(get_db)):
-    key_id=os.getenv("RAZORPAY_KEY_ID","");key_secret=os.getenv("RAZORPAY_KEY_SECRET","")
-    if not key_id or not key_secret:raise HTTPException(503,"Razorpay checkout is not configured")
-    if b.billing_cycle not in ("monthly","yearly"):raise HTTPException(400,"Billing cycle must be monthly or yearly")
+def subscription_checkout(b:SubscriptionCheckout,g=Depends(owner),usr=Depends(cur),db=Depends(get_db),req:Request=None):
+    """Create a Razorpay order for Standard Checkout (UPI apps, cards, netbanking, wallets).
+    In local mode no order is created at Razorpay: a simulated payment is returned instead."""
+    mode=payment_mode(req)
+    key_id=rzp_keys()[0] if mode=="razorpay" else ""
+    if mode=="off":rzp_keys()
     plan=db.get(SubPlan,b.plan_id)
     if not plan:raise HTTPException(404,"Subscription plan not found")
-    price=plan.price if b.billing_cycle=="monthly" else yearly_price(db,plan.id)
-    if price<1:raise HTTPException(400,"This plan has no price for the selected billing cycle")
-    months=1 if b.billing_cycle=="monthly" else 12
+    cycle=plan.billing_cycle or "monthly"   # the plan decides its own cycle: nothing else is asked
+    if b.billing_cycle and b.billing_cycle!=cycle:raise HTTPException(400,f"{plan.name} is a {cycle} plan")
+    price=plan.price
+    if price<1:raise HTTPException(400,"This plan has no price yet")
+    months=PLAN_MONTHS[cycle]
     reference=secrets.token_urlsafe(18)
-    payment=SubscriptionPayment(gym_id=g.id,plan_id=plan.id,billing_cycle=b.billing_cycle,months=months,
-                                amount_paise=price*100,reference_id=reference)
+    payment=SubscriptionPayment(gym_id=g.id,plan_id=plan.id,billing_cycle=cycle,months=months,amount_paise=price*100,reference_id=reference)
     db.add(payment);db.flush()
+    order={"id":"sim_"+reference} if mode=="simulated" else rzp_call("POST","/orders",json={"amount":price*100,"currency":"INR","receipt":reference,
+        "notes":{"gym_id":str(g.id),"plan_id":str(plan.id),"subscription_payment_id":str(payment.id)}})
+    if not order or not order.get("id"):
+        payment.status="FAILED";db.commit()
+        raise HTTPException(502,"Razorpay could not start the payment. Try again shortly.")
+    payment.gateway_order_id=order["id"];payment.status="PENDING"
     profile=db.scalar(select(GymProfile).where(GymProfile.gym_id==g.id))
-    owner_phone=profile.contact_phone if profile else ""
-    owner_name=profile.owner_name if profile and profile.owner_name else g.name
-    payload={"amount":price*100,"currency":"INR","accept_partial":False,
-             "description":f"GymPilot {b.billing_cycle} plan - {plan.name}","reference_id":reference,
-             "expire_by":int(time.time()+7*24*60*60),"customer":{"name":owner_name,
-             "email":usr.email,**({"contact":owner_phone} if owner_phone else {})},
-             "notify":{"email":True,"sms":bool(owner_phone)},"reminder_enable":True,
-             "callback_url":site_url(request)+"/?billing=waiting",
-             "callback_method":"get","notes":{"gym_id":str(g.id),"plan_id":str(plan.id),"months":str(months),"subscription_payment_id":str(payment.id)}}
-    record_audit(db,actor=usr,gym_id=g.id,action="SUBSCRIPTION_CHECKOUT_CREATED",entity="subscription_payment",entity_id=payment.id,
-                 after={"plan":plan.name,"cycle":b.billing_cycle,"amount":price,"status":"CREATING"})
+    record_audit(db,actor=usr,gym_id=g.id,action="SUBSCRIPTION_CHECKOUT_CREATED",entity="subscription_payment",entity_id=payment.id,after={"plan":plan.name,"cycle":cycle,"amount":price})
     db.commit()
-    try:
-        response=requests.post("https://api.razorpay.com/v1/payment_links",auth=(key_id,key_secret),json=payload,timeout=20)
-        response.raise_for_status();data=response.json()
-        if not data.get("id") or not data.get("short_url"):raise ValueError("Razorpay returned no payment link")
-    except (requests.RequestException,ValueError):
-        payment.status="FAILED"
-        record_audit(db,actor=usr,gym_id=g.id,action="SUBSCRIPTION_CHECKOUT_FAILED",entity="subscription_payment",
-                     entity_id=payment.id,after={"plan":plan.name,"cycle":b.billing_cycle})
-        db.commit()
-        raise HTTPException(502,"Razorpay could not create a payment link. Check the provider configuration and try again.")
-    payment.gateway_link_id=data["id"];payment.status="PENDING";db.commit()
-    return {"payment_url":data["short_url"],"status":payment.status}
+    return {"mode":mode,"payment_id":payment.id,"key_id":key_id,"order_id":order["id"],"amount":price*100,"currency":"INR",
+            "description":f"GymPilot {plan.name} ({cycle})",
+            "prefill":{"name":(profile.owner_name if profile and profile.owner_name else g.name),"email":usr.email,
+                       **({"contact":profile.contact_phone} if profile and profile.contact_phone else {})}}
+@router.post("/subscription/request")
+def request_plan(b:PlanRequest,g=Depends(owner),usr=Depends(cur),db=Depends(get_db)):
+    """Used when online payment is not switched on: tells the GymPilot team which plan the gym wants.
+    It becomes a support ticket the platform team can see (works while the gym is frozen)."""
+    plan=db.get(SubPlan,b.plan_id)
+    if not plan:raise HTTPException(404,"Plan not found")
+    cycle=plan.billing_cycle or "monthly"
+    subject=f"Plan request: {plan.name} ({cycle}, Rs {plan.price})"[:160]
+    ticket=db.scalar(select(SupportTicket).where(SupportTicket.gym_id==g.id,SupportTicket.subject==subject,SupportTicket.status.in_(("OPEN","IN_PROGRESS"))))
+    if not ticket:
+        ticket=SupportTicket(gym_id=g.id,subject=subject,priority="HIGH",description=(
+            f"{g.name} ({g.public_id}) wants the {plan.name} plan ({cycle}, Rs {plan.price}). Online payment is not enabled, so please contact "
+            f"{usr.email} to collect payment, then activate it in Plans > Activate a plan manually using Gym ID {g.public_id}."))
+        db.add(ticket);db.flush()
+        record_audit(db,actor=usr,gym_id=g.id,action="PLAN_REQUESTED",entity="support_ticket",entity_id=ticket.id,after={"plan_id":plan.id,"cycle":cycle})
+        db.commit();return {"ok":True,"already_requested":False,"ticket_id":ticket.id}
+    return {"ok":True,"already_requested":True,"ticket_id":ticket.id}
+class PaymentConfirm(BaseModel):
+    razorpay_order_id:str=Field(max_length=64);razorpay_payment_id:str=Field(max_length=64);razorpay_signature:str=Field(max_length=128)
+@router.post("/subscription/verify")
+def subscription_verify(b:PaymentConfirm,g=Depends(owner),db=Depends(get_db)):
+    """Called by the browser after Checkout. The signature proves Razorpay issued this payment for this order."""
+    _,secret=rzp_keys()
+    good=hmac.new(secret.encode(),f"{b.razorpay_order_id}|{b.razorpay_payment_id}".encode(),hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(good,b.razorpay_signature):raise HTTPException(400,"Payment signature is invalid")
+    payment=db.scalar(select(SubscriptionPayment).where(SubscriptionPayment.gateway_order_id==b.razorpay_order_id,SubscriptionPayment.gym_id==g.id))
+    if not payment:raise HTTPException(404,"Payment not found")
+    if payment.status=="PAID":return {"status":"PAID"}
+    info=rzp_call("GET","/payments/"+b.razorpay_payment_id)
+    if not info or info.get("order_id")!=b.razorpay_order_id:return {"status":"PENDING"}   # webhook will finish it
+    if info.get("status")=="captured":return {"status":"PAID" if settle(db,payment,info["id"],info.get("amount")) else "REVIEW"}
+    return {"status":"FAILED" if info.get("status")=="failed" else "PENDING"}
+class SimulatedPayment(BaseModel):
+    payment_id:int;outcome:str=Field(pattern="^(success|failure)$")
+@router.post("/subscription/simulate")
+def subscription_simulate(b:SimulatedPayment,g=Depends(owner),db=Depends(get_db),req:Request=None):
+    """Local testing only: pretend the payment succeeded or failed. Refused on a deployed server."""
+    if payment_mode(req)!="simulated":raise HTTPException(403,"Simulated payments are only available when running locally")
+    payment=db.get(SubscriptionPayment,b.payment_id)
+    if not payment or payment.gym_id!=g.id or not (payment.gateway_order_id or "").startswith("sim_"):raise HTTPException(404,"Payment not found")
+    if payment.status=="PAID":return {"status":"PAID"}
+    if b.outcome=="failure":
+        payment.status="FAILED";db.commit();return {"status":"FAILED"}
+    return {"status":"PAID" if settle(db,payment,"sim_pay_"+secrets.token_hex(6),payment.amount_paise) else "REVIEW"}
+@router.get("/subscription/payments/{pid}")
+def subscription_payment_status(pid:int,g=Depends(owner),db=Depends(get_db)):
+    p=db.get(SubscriptionPayment,pid)
+    if not p or p.gym_id!=g.id:raise HTTPException(404)
+    return {"status":p.status,"ends":str(sub_of(db,g.id).ends)}
 @router.post("/razorpay/webhook")
 async def rzp(req:Request,db=Depends(get_db)):
     body=await req.body();sec=os.getenv("RAZORPAY_WEBHOOK_SECRET","")
@@ -147,22 +294,37 @@ async def rzp(req:Request,db=Depends(get_db)):
     except json.JSONDecodeError:raise HTTPException(400,"Invalid webhook payload")
     event=e.get("event");payload=e.get("payload",{})
     payment_obj=payload.get("payment",{}).get("entity",{})
-    link_obj=payload.get("payment_link",{}).get("entity",{})
+    link_obj=payload.get("payment_link",{}).get("entity",{});order_obj=payload.get("order",{}).get("entity",{})
     link_id=link_obj.get("id") or payment_obj.get("payment_link_id")
-    payment=db.scalar(select(SubscriptionPayment).where(SubscriptionPayment.gateway_link_id==link_id)) if link_id else None
-    if payment and event in ("payment_link.paid","payment.captured") and payment.status!="PAID":
-        payment.status="PAID";payment.gateway_payment_id=payment_obj.get("id","");payment.paid_at=now()
-        activate(db,payment.gym_id,payment.plan_id,payment.months)
-        record_audit(db,actor_role="SYSTEM",gym_id=payment.gym_id,action="SUBSCRIPTION_PAYMENT_CAPTURED",
-                     entity="subscription_payment",entity_id=payment.id,
-                     after={"plan_id":payment.plan_id,"cycle":payment.billing_cycle,"amount_paise":payment.amount_paise})
-        db.commit()
-    elif payment and event in ("payment.failed","payment_link.cancelled") and payment.status in ("CREATING","PENDING"):
-        payment.status="FAILED"
-        record_audit(db,actor_role="SYSTEM",gym_id=payment.gym_id,action="SUBSCRIPTION_PAYMENT_FAILED",
-                     entity="subscription_payment",entity_id=payment.id,after={"cycle":payment.billing_cycle})
+    order_id=order_obj.get("id") or payment_obj.get("order_id")
+    payment=None
+    if link_id:payment=db.scalar(select(SubscriptionPayment).where(SubscriptionPayment.gateway_link_id==link_id))
+    if not payment and order_id:payment=db.scalar(select(SubscriptionPayment).where(SubscriptionPayment.gateway_order_id==order_id))
+    if payment and event in ("payment_link.paid","payment.captured","order.paid"):
+        amount=payment_obj.get("amount") if payment_obj.get("amount") is not None else order_obj.get("amount_paid")
+        if amount is not None:settle(db,payment,payment_obj.get("id",""),amount)
+    elif payment and payment.gateway_link_id and event in ("payment.failed","payment_link.cancelled") and payment.status in ("CREATING","PENDING"):
+        payment.status="FAILED"   # an order stays payable after a failed attempt, so only legacy links fail here
+        record_audit(db,actor_role="SYSTEM",gym_id=payment.gym_id,action="SUBSCRIPTION_PAYMENT_FAILED",entity="subscription_payment",entity_id=payment.id,after={"cycle":payment.billing_cycle})
         db.commit()
     return {"ok":True}
+def renewal_text(status,left,ends):
+    if status=="EXPIRED":return f"Your GymPilot plan ended on {ends}. The platform is frozen for your gym, staff and members. Your data is safe. Renew in Billing to unlock it."
+    if left==0:return f"Your GymPilot plan ends today ({ends}). Renew in Billing now: the platform freezes after today."
+    return f"Your GymPilot plan ends in {left} day{'s' if left>1 else ''} ({ends}). Renew in Billing to avoid a freeze."
+def subscription_reminders(db,g):
+    """Tell the owner once a day (in-app alert plus e-mail when SMTP is set) from 6 days before the plan ends,
+    and once when it has ended. The text carries the date and the day count, so each message is stored once."""
+    s,status,left=plan_state(db,g.id)
+    if status=="NO_PLAN" or (status=="ACTIVE" and left>RENEWAL_BANNER_DAYS):return
+    text=renewal_text(status,left,s.ends)
+    if db.scalar(select(Notif.id).where(Notif.gym_id==g.id,Notif.text==text)):return
+    notify(db,g.id,text,"ALERT");db.commit()
+    if os.getenv("PLAN_EMAIL_REMINDERS","1")=="1":
+        try:
+            to,_=daily_report.owner_email(db,g)
+            if to:mail(to,"GymPilot plan "+("has ended" if status=="EXPIRED" else "ends soon"),f"{g.name}: {text}\n\n{runtime.mail_base_url()}/billing")
+        except Exception as e:print("plan reminder mail",g.id,e)
 
 @router.get("/profile")
 def gym_profile(g=Depends(owner),usr=Depends(cur),db=Depends(get_db)):
@@ -359,13 +521,14 @@ def admin_gyms(_=Depends(master),db=Depends(get_db)):
     items=[]
     for gym in gyms:
         owner_email=db.scalar(select(User.email).where(User.gym_id==gym.id,User.role=="OWNER")) or ""
-        subscription=db.scalar(select(GymSub).where(GymSub.gym_id==gym.id))
-        plan=db.get(SubPlan,subscription.plan_id) if subscription and subscription.plan_id else None
+        subscription,plan_status,days_left=plan_state(db,gym.id)
+        plan=db.get(SubPlan,subscription.plan_id) if subscription.plan_id else None
         items.append({"id":gym.id,"public_id":gym.public_id,"name":gym.name,"owner_email":owner_email,
                       "members":db.scalar(select(func.count()).select_from(Member).where(Member.gym_id==gym.id)) or 0,
                       "revenue":db.scalar(select(func.coalesce(func.sum(Payment.amount),0)).where(Payment.gym_id==gym.id)) or 0,
-                      "suspended":gym.suspended,"plan":plan.name if plan else "Trial",
-                      "ends":str(subscription.ends) if subscription else ""})
+                      "suspended":gym.suspended,"plan":plan.name if plan else "No plan",
+                      "plan_status":plan_status,"days_left":days_left if subscription.plan_id else None,
+                      "ends":str(subscription.ends) if subscription.plan_id else ""})
     return items
 
 @router.get("/admin/gyms/{gid}")
@@ -373,34 +536,39 @@ def admin_gym_detail(gid:int,_=Depends(master),db=Depends(get_db)):
     gym=db.get(Gym,gid)
     if not gym:raise HTTPException(404,"Gym not found")
     profile=db.scalar(select(GymProfile).where(GymProfile.gym_id==gid))
-    subscription=db.scalar(select(GymSub).where(GymSub.gym_id==gid))
-    plan=db.get(SubPlan,subscription.plan_id) if subscription and subscription.plan_id else None
+    subscription,plan_status,days_left=plan_state(db,gid)
+    plan=db.get(SubPlan,subscription.plan_id) if subscription.plan_id else None
     members=list(db.scalars(select(Member).where(Member.gym_id==gid)))
     today_value=today();payments=db.scalars(select(Payment).where(Payment.gym_id==gid))
     visits=db.scalar(select(func.count()).select_from(Attendance).where(Attendance.gym_id==gid)) or 0
-    sheet=db.scalar(select(Sheet).where(Sheet.gym_id==gid))
-    return {"id":gym.id,"public_id":gym.public_id,"name":gym.name,"suspended":gym.suspended,
+    photos=[{"id":p.id,"uploaded_at":(p.uploaded_at+IST).strftime("%d %b %Y, %I:%M %p"),"uploaded_by":p.uploaded_by,
+             "file_name":p.file_name,"drive_url":p.drive_url,"is_current":p.is_current}
+            for p in db.scalars(select(GymPhoto).where(GymPhoto.gym_id==gid).order_by(GymPhoto.id.desc()))]
+    return {"id":gym.id,"public_id":gym.public_id,"name":gym.name,"suspended":gym.suspended,"photos":photos,
             "owners":[{"email":u.email,"role":u.role} for u in db.scalars(select(User).where(User.gym_id==gid,User.role=="OWNER"))],
             "profile":{"owner_name":profile.owner_name,"contact_phone":profile.contact_phone,"contact_email":profile.contact_email,
                        "address":profile.address,"city":profile.city,"state":profile.state,"postal_code":profile.postal_code,
                        "website":profile.website,"opening_hours":profile.opening_hours} if profile else {},
             "settings":{"whatsapp_enabled":gym.wa_on,"calls_enabled":gym.call_on,"automations_paused":gym.paused,
                         "quiet_hours":[gym.q_start,gym.q_end],"inactive_days":gym.inactive_days},
-            "subscription":{"plan":plan.name if plan else "Trial","ends":str(subscription.ends) if subscription else "",
-                           "status":"ACTIVE" if subscription and subscription.ends>=today_value else "TRIAL/EXPIRED"},
+            "subscription":{"plan":plan.name if plan else "No plan","ends":str(subscription.ends) if subscription.plan_id else "",
+                           "status":plan_status,"days_left":days_left if subscription.plan_id else None},
+            "billing":[{"id":x.id,"plan":(db.get(SubPlan,x.plan_id).name if db.get(SubPlan,x.plan_id) else ""),"cycle":x.billing_cycle,
+                        "amount":x.amount_paise//100,"status":x.status,"created_at":(x.created_at+IST).strftime("%d %b %Y, %I:%M %p"),
+                        "paid_at":(x.paid_at+IST).strftime("%d %b %Y, %I:%M %p") if x.paid_at else ""}
+                       for x in db.scalars(select(SubscriptionPayment).where(SubscriptionPayment.gym_id==gid).order_by(SubscriptionPayment.id.desc()).limit(50))],
             "metrics":{"members":len(members),"active_members":sum(m.expiry>=today_value for m in members),
                        "expired_members":sum(m.expiry<today_value for m in members),
                        "revenue":sum(p.amount for p in payments),"checkins":visits,
                        "member_tickets":db.scalar(select(func.count()).select_from(GymMemberTicket).where(GymMemberTicket.gym_id==gid)) or 0},
-            "integrations":{"sheets_configured":bool(sheet),"last_sheet_sync":str(sheet.last_sync or "") if sheet else "",
-                            "gym_whatsapp_configured":db.scalar(select(func.count()).select_from(GymWA).where(GymWA.gym_id==gid))>0},
+            "whatsapp":{"gym_number_configured":db.scalar(select(func.count()).select_from(GymWA).where(GymWA.gym_id==gid))>0},
             "branches":[{"id":branch.id,"name":branch.name,"address":branch.address} for branch in db.scalars(select(Branch).where(Branch.gym_id==gid))]}
 
 @router.post("/import")
 def imp(b:MemberImport,g=Depends(owner),db=Depends(get_db)):
     ok,bad=preview_import(db,g,b.csv)
     if b.confirm and ok:
-        check_limit(db,g,len(ok))
+        require_active_plan(db,g)
         for n,ph,pl,jd,ex,am in ok:new_member(db,g.id,n,ph,pl,am,False,False,jd).expiry=ex
         db.commit()
     return {"valid":len(ok),"invalid":bad[:50],"imported":len(ok) if b.confirm else 0}
@@ -446,32 +614,12 @@ async def imp_upload(file:UploadFile=File(...),confirm:bool=Form(False),g=Depend
             raise HTTPException(400,"Could not read the Excel workbook") from exc
     ok,bad=preview_import(db,g,text)
     if confirm and ok:
-        check_limit(db,g,len(ok))
+        require_active_plan(db,g)
         for n,ph,pl,jd,ex,am in ok:new_member(db,g.id,n,ph,pl,am,False,False,jd).expiry=ex
         db.commit()
     return {"valid":len(ok),"invalid":bad[:50],"imported":len(ok) if confirm else 0,
             "preview":[{"name":n,"phone":ph[:2]+"******"+ph[-2:],"plan":pl,"amount":am,"join_date":str(jd),"expiry":str(ex)}
                        for n,ph,pl,jd,ex,am in ok[:25]]}
-@router.post("/public/join/{pid}")
-def join(pid:str,b:PublicJoin,db=Depends(get_db)):
-    g=db.scalar(select(Gym).where(Gym.public_id==pid))
-    if not g or g.suspended or b.plan not in PLANS:raise HTTPException(404,"Invalid link")
-    rl("join"+pid+phone_of(b.phone),3,3600)
-    db.add(Enq(gym_id=g.id,name=b.name.strip()[:80],phone=phone_of(b.phone),plan=b.plan,cw=b.cw,cc=b.cc));notify(db,g.id,f"New join request: {b.name}","INFO");db.commit();return {"ok":True}
-@router.get("/enquiries")
-def enqs(g=Depends(owner),db=Depends(get_db)):return [{"id":e.id,"name":e.name,"plan":e.plan,"cw":e.cw,"cc":e.cc} for e in db.scalars(select(Enq).where(Enq.gym_id==g.id,Enq.status=="PENDING"))]
-def enq_of(db,g,i):
-    e=db.get(Enq,i)
-    if not e or e.gym_id!=g.id or e.status!="PENDING":raise HTTPException(404)
-    return e
-@router.post("/enquiries/{i}/approve")
-def approve(i:int,b:EnquiryApproval,g=Depends(owner),db=Depends(get_db)):
-    e=enq_of(db,g,i);check_limit(db,g)
-    if db.scalar(select(Member.id).where(Member.gym_id==g.id,Member.phone==e.phone)):raise HTTPException(400,"Already a member")
-    new_member(db,g.id,e.name,e.phone,e.plan,b.amount,e.cw,e.cc);e.status="APPROVED";db.commit();return {"ok":True}
-@router.post("/enquiries/{i}/reject")
-def reject(i:int,g=Depends(owner),db=Depends(get_db)):
-    enq_of(db,g,i).status="REJECTED";db.commit();return {"ok":True}
 # ---- QR attendance (scan -> OTP -> explicit approve) ----
 def active_qr(db,g):
     q=db.scalar(select(Qr).where(Qr.gym_id==g.id,Qr.active==True))
@@ -486,9 +634,13 @@ def qrlink(request:Request,g=Depends(owner),db=Depends(get_db)):return {"url":f"
 @router.get("/qr/png")
 def qrpng(request:Request,g=Depends(owner),db=Depends(get_db)):
     import qrcode;b=io.BytesIO();qrcode.make(f"{site_url(request)}/scan/{active_qr(db,g).token}").save(b,"PNG");return Response(b.getvalue(),media_type="image/png")
+def member_side_active(db,gym_id):
+    """Members use the platform too (QR check-in, /me portal): they are frozen together with their gym."""
+    if gym_frozen(db,gym_id):raise HTTPException(403,FROZEN_MESSAGE)
 def qr_gym(db,t):
     q=db.scalar(select(Qr).where(Qr.token==t,Qr.active==True))
     if not q:raise HTTPException(404,"Invalid or revoked QR")
+    member_side_active(db,q.gym_id)
     return db.get(Gym,q.gym_id)
 def find(db,g,phone):
     m=db.scalar(select(Member).where(Member.gym_id==g.id,Member.phone==phone_of(phone)))
@@ -498,7 +650,7 @@ def find(db,g,phone):
 def otp(t:str,b:PhoneInput,db=Depends(get_db)):
     g=qr_gym(db,t);m=find(db,g,b.phone);rl("otp"+m.phone,3,600);c=f"{secrets.randbelow(10**6):06d}"
     db.add(Otp(gym_id=g.id,phone=m.phone,code=hashlib.sha256(c.encode()).hexdigest(),exp=now()+dt.timedelta(minutes=5)));db.commit()
-    if os.getenv("OTP_MOCK","1")=="1":return {"otp":c,"note":"dev mode: OTP shown here. Set OTP_MOCK=0 to send via WhatsApp"}
+    if otp_mock():return {"otp":c,"note":"dev mode: OTP shown here. Set OTP_MOCK=0 to send via WhatsApp"}
     send_wa(m,g,f"Your check-in code is {c}");return {"sent":True}
 @router.post("/scan/{t}/verify")
 def verify(t:str,b:OtpVerification,db=Depends(get_db)):
@@ -510,18 +662,23 @@ def verify(t:str,b:OtpVerification,db=Depends(get_db)):
     o.tries=99;db.commit();p=f"{m.id}.{g.id}.{int(time.time())+600}"
     return {"session":p+"."+sign(p),"name":m.name,"expiry":str(m.expiry),"active":m.expiry>=today()}
 @router.post("/scan/{t}/approve")
-def scan_ok(t:str,b:ScanApproval,background_tasks:BackgroundTasks,db=Depends(get_db)):
+def scan_ok(t:str,b:ScanApproval,db=Depends(get_db)):
     g=qr_gym(db,t)
     try:
         mid,gid,exp,sig=b.session.split(".");assert hmac.compare_digest(sig,sign(f"{mid}.{gid}.{exp}")) and int(exp)>time.time() and int(gid)==g.id
     except Exception:raise HTTPException(401,"Session invalid for this gym")
     m=db.get(Member,int(mid))
     if m.expiry<today():raise HTTPException(400,"Membership expired")
-    if not db.scalar(select(Attendance.id).where(Attendance.member_id==m.id,Attendance.day==today())):db.add(Attendance(gym_id=g.id,member_id=m.id,day=today()))
+    fresh=not db.scalar(select(Attendance.id).where(Attendance.member_id==m.id,Attendance.day==today()))
+    if fresh:db.add(Attendance(gym_id=g.id,member_id=m.id,day=today()))
     m.last_visit=today()
-    for j in db.scalars(select(Job).where(Job.member_id==m.id,Job.purpose=="INACT",Job.status.in_(("PENDING","RETRYING")))):j.status="CANCELLED"
+    for j in db.scalars(select(Job).where(Job.member_id==m.id,Job.purpose.in_(("INACT","INACT2")),Job.status.in_(("PENDING","RETRYING")))):j.status="CANCELLED"
     record_audit(db,actor_role="MEMBER",gym_id=g.id,action="ATTENDANCE_RECORDED",entity="member",entity_id=m.id,after={"day":str(today()),"source":"qr"})
-    db.commit();background_tasks.add_task(sync_for_gym,g.id);emit("CHECKIN",gym_id=g.id,member_id=m.id,gym=g.name,public_id=g.public_id,member=m.name,phone=mask(m.phone),detail=str(today()));return {"ok":True,"name":m.name}
+    db.commit()
+    if fresh:
+        from gympilot_core import drive   # lazy: avoids a circular import
+        drive.append_attendance(g.id,m.id)
+    return {"ok":True,"name":m.name}
 
 def attendance_data(db,g,start,end):
     rows=db.execute(
@@ -695,53 +852,8 @@ def report(kind:str,fmt:str,start_date:dt.date|None=None,end_date:dt.date|None=N
             c.drawString(30,y," | ".join(map(str,row))[:150]);y-=14
         c.save();mt="application/pdf"
     return Response(buf.getvalue(),media_type=mt,headers={"Content-Disposition":f'attachment; filename="{kind}.{fmt}"'})
-# ---- Google Sheets (service account; owner shares sheet with its email) ----
-def _tok():
-    raw=os.getenv("GOOGLE_SA_JSON")
-    if not raw:return None
-    from google.oauth2 import service_account;from google.auth.transport.requests import Request as R
-    info=json.loads(raw if raw.strip().startswith("{") else open(raw).read())
-    c=service_account.Credentials.from_service_account_info(info,scopes=["https://www.googleapis.com/auth/spreadsheets"]);c.refresh(R());return c.token,info["client_email"]
-def sync(db,g):
-    s=db.scalar(select(Sheet).where(Sheet.gym_id==g.id))
-    if not s:return
-    try:
-        t=_tok()
-        if not t:s.error="MOCK: server has no GOOGLE_SA_JSON"
-        else:
-            H={"Authorization":"Bearer "+t[0]}
-            for tab,kind in(("Members","members"),("Payments","payments"),("Attendance","attendance")):
-                head,rows=table(db,g,kind);base=f"https://sheets.googleapis.com/v4/spreadsheets/{s.sheet_id}/values/{tab}"
-                requests.post(base+":clear",headers=H,timeout=20).raise_for_status()
-                requests.put(base+"!A1?valueInputOption=RAW",headers=H,json={"values":[head]+rows},timeout=30).raise_for_status()
-            s.error=""
-    except Exception as e:s.error=str(e)[:200]
-    s.last_sync=now();db.commit()
-def sync_for_gym(gym_id):
-    with SL() as db:
-        gym=db.get(Gym,gym_id)
-        if gym:sync(db,gym)
-def sync_due(db,g):
-    s=db.scalar(select(Sheet).where(Sheet.gym_id==g.id))
-    if s and (not s.last_sync or now()-s.last_sync>dt.timedelta(minutes=15)):sync(db,g)
-@router.put("/sheets")
-def sheet_set(b:SheetConfig,g=Depends(owner),db=Depends(get_db)):
-    s=db.scalar(select(Sheet).where(Sheet.gym_id==g.id))
-    if s:s.sheet_id=b.sheet_id.strip()
-    else:db.add(Sheet(gym_id=g.id,sheet_id=b.sheet_id.strip()))
-    db.commit();return {"ok":True}
-@router.get("/sheets")
-def sheet_get(g=Depends(owner),db=Depends(get_db)):
-    s=db.scalar(select(Sheet).where(Sheet.gym_id==g.id));t=None
-    try:t=_tok()
-    except Exception:pass
-    return {"sheet_id":s.sheet_id if s else "","last_sync":str(s.last_sync or "") if s else "","error":s.error if s else "","service_email":t[1] if t else ""}
-@router.post("/sheets/sync")
-def sheet_now(g=Depends(owner),db=Depends(get_db)):sync(db,g);return {"ok":True}
 @pages.get("/scan/{t}")
 def sp(t:str):return FileResponse(ST+"/scan.html")
-@pages.get("/join/{pid}")
-def jp(pid:str):return FileResponse(ST+"/join.html")
 
 # ---- support tickets ----
 TICKET_STATUSES={"OPEN","IN_PROGRESS","WAITING_ON_GYM","RESOLVED","CLOSED"}
@@ -834,65 +946,36 @@ def update_support_ticket(tid:int,b:SupportTicketUpdate,usr=Depends(master),db=D
     db.commit()
     return {"ok":True}
 
-# ---- n8n bridge (all endpoints need the shared secret header) ----
-def secret_ok(req):
-    s=os.getenv("N8N_SECRET","")
-    if not s or not hmac.compare_digest(req.headers.get("x-gympilot-secret",""),s):raise HTTPException(401,"Bad secret")
+def record_member_response(db,g,m,text):
+    """Remember that a member answered us and stop calling them about it."""
+    m.last_response_at=now();m.last_response_text=(text or "")[:250]
+    for j in db.scalars(select(Job).where(Job.member_id==m.id,Job.kind=="CALL",Job.status.in_(("PENDING","RETRYING")))):j.status="CANCELLED"
 
-
-@router.post("/n8n/event")
-def n8n_event(b:N8nEventIn,req:Request,db=Depends(get_db)):
-    secret_ok(req)
-    gym=db.scalar(select(Gym).where(Gym.public_id==b.public_id))
-    if not gym:raise HTTPException(404,"Gym not found")
-    existing=db.scalar(select(IntegrationEvent).where(IntegrationEvent.event_id==b.event_id))
-    if existing:
-        if existing.gym_id!=gym.id:raise HTTPException(409,"Event ID already belongs to another gym")
-        return {"ok":True,"duplicate":True,"id":existing.id}
-    member=db.get(Member,b.member_id) if b.member_id else None
-    if b.member_id and (not member or member.gym_id!=gym.id):raise HTTPException(404,"Member not found")
-    event=IntegrationEvent(event_id=b.event_id,gym_id=gym.id,member_id=member.id if member else None,
-                           event_type=b.event_type,member_name=member.name if member else b.member.strip(),
-                           phone=b.phone.strip(),detail=b.detail.strip())
-    db.add(event);db.commit();db.refresh(event)
-    return {"ok":True,"id":event.id}
-
-
-@router.post("/n8n/callback")
-def n8n_cb(b:N8nJobCallback,req:Request,db=Depends(get_db)):
-    secret_ok(req);j=db.get(Job,b.job_id)
-    if not j or j.kind=="CALL" or j.provider not in("n8n","n8n-dispatching"):raise HTTPException(404,"No n8n-dispatched job")
-    if j.status in("SENT","FAILED","CANCELLED","SKIPPED"):return {"ok":True,"duplicate":True}
-    if j.status not in("DISPATCHING","DISPATCHED"):raise HTTPException(404,"No dispatched job")
-    if b.status=="SENT":
-        j.status="SENT"
-        if b.provider_id:j.provider="n8n:"+b.provider_id
-        j.provider_status="sent";j.error=""
-        j.dispatched_at=j.dispatched_at or now()
-    else:
-        j.tries+=1;j.error=b.error[:200];j.status="FAILED" if j.tries>=3 else "RETRYING";j.run_at=now()+dt.timedelta(minutes=5*2**j.tries)
-        j.provider_status="failed"
-    db.commit()
-    if j.status=="FAILED":
-        g=db.get(Gym,j.gym_id);m=db.get(Member,j.member_id);emit("JOB_FAILED",gym_id=g.id,member_id=m.id,gym=g.name,public_id=g.public_id,member=m.name,phone=mask(m.phone),detail=f"{j.kind} {j.purpose}: {j.error}");notify(db,g.id,f"{j.kind} {j.purpose} to {m.name} failed: {j.error}","ALERT");db.commit()
-    return {"ok":True}
-@router.post("/n8n/optout")
-def n8n_optout(b:N8nOptOut,req:Request,db=Depends(get_db)):   # e.g. IVR "press 3"
-    secret_ok(req);g=db.scalar(select(Gym).where(Gym.public_id==b.public_id))
-    m=db.scalar(select(Member).where(Member.gym_id==g.id,Member.phone==phone_of(b.phone))) if g else None
-    if not m:raise HTTPException(404)
-    m.opted_out=True
-    for j in db.scalars(select(Job).where(Job.member_id==m.id,Job.status.in_(("PENDING","RETRYING")))):j.status="CANCELLED"
-    db.commit();return {"ok":True}
-@router.get("/n8n/report")
-def n8n_report(req:Request,db=Depends(get_db)):
-    secret_ok(req);t=today();out=[]
-    for g in db.scalars(select(Gym)):
-        ms=list(db.scalars(select(Member).where(Member.gym_id==g.id)));u=db.scalar(select(User).where(User.gym_id==g.id))
-        out.append({"name":g.name,"public_id":g.public_id,"owner_email":u.email if u else "","total":len(ms),"active":sum(m.expiry>=t for m in ms),"expired":sum(m.expiry<t for m in ms),
-          "expiring7":sum(0<=(m.expiry-t).days<=7 for m in ms),"inactive":sum(m.expiry>=t and (t-(m.last_visit or m.join_date)).days>=g.inactive_days for m in ms),
-          "collection_today":sum(p.amount for p in db.scalars(select(Payment).where(Payment.gym_id==g.id,Payment.paid_on==t)))})
-    return {"gyms":out}
+# ---- owner-facing daily report (preview, send now, history) ----
+@router.get("/daily-report")
+def daily_preview(date:dt.date|None=None,g=Depends(owner),db=Depends(get_db)):
+    day=date or today()
+    if day>today():raise HTTPException(400,"Date is in the future")
+    report=daily_report.build_report(db,g,day);subject,text,html=daily_report.render(report)
+    to,source=daily_report.owner_email(db,g)
+    log=db.scalar(select(DailyReport).where(DailyReport.gym_id==g.id,DailyReport.report_date==day))
+    return {"report":report,"subject":subject,"text":text,"html":html,"recipient":to,"recipient_source":source,
+            "status":log.status if log else "NOT_SENT","error":log.error if log else "","report_hour":daily_report.report_hour()}
+@router.post("/daily-report/send")
+def daily_send(g=Depends(owner),usr=Depends(cur),db=Depends(get_db)):
+    rl("dailyreport"+str(g.id),5,3600)
+    log=daily_report.deliver(db,g,report_mailer_for(db,g),day=today(),channel="manual",force=True)
+    record_audit(db,actor=usr,gym_id=g.id,action="DAILY_REPORT_SENT_MANUALLY",entity="gym",entity_id=g.id,after={"status":log.status,"to":log.recipient});db.commit()
+    return {"status":log.status,"recipient":log.recipient,"error":log.error}
+@router.get("/daily-report/whatsapp")
+def daily_whatsapp_status(g=Depends(owner),db=Depends(get_db)):
+    log=db.scalar(select(OwnerWaReport).where(OwnerWaReport.gym_id==g.id).order_by(OwnerWaReport.report_date.desc()))
+    return {"params":daily_report.whatsapp_summary(db,g,today()),
+            "last":{"date":str(log.report_date),"status":log.status,"error":log.error} if log else None}
+@router.get("/daily-report/history")
+def daily_history(g=Depends(owner),db=Depends(get_db)):
+    return [{"date":str(r.report_date),"status":r.status,"recipient":r.recipient,"channel":r.channel,"attempts":r.attempts,"error":r.error}
+            for r in db.scalars(select(DailyReport).where(DailyReport.gym_id==g.id).order_by(DailyReport.report_date.desc()).limit(14))]
 
 # ================= v4: staff, branches, alerts, reset, member portal, webhooks =================
 sha=lambda x:hashlib.sha256(x.encode()).hexdigest()
@@ -935,21 +1018,45 @@ def notifs(start_date:dt.date|None=None,end_date:dt.date|None=None,g=Depends(own
 def notifs_read(g=Depends(owner),db=Depends(get_db)):
     for n in db.scalars(select(Notif).where(Notif.gym_id==g.id,Notif.read==False)):n.read=True
     db.commit();return {"ok":True}
-def mail(to,subj,body,att=None):
-    h=os.getenv("SMTP_HOST")
-    if not h:print("MAIL not configured:",subj);return False
-    import smtplib;from email.message import EmailMessage
-    m=EmailMessage();m["From"]=os.getenv("SMTP_FROM");m["To"]=to;m["Subject"]=subj;m.set_content(body)
+def mail(to,subj,body,att=None,html=None,smtp=None,from_name=None,reply_to=None):
+    """Send e-mail. `smtp` (dict host/port/user/password/from) is a gym's own mailbox; without it the platform SMTP_* is used.
+    Returns False (and sends nothing) when no SMTP is available."""
+    cfg=smtp or ({"host":os.getenv("SMTP_HOST"),"port":int(os.getenv("SMTP_PORT","587")),"user":os.getenv("SMTP_USER"),
+                  "password":os.getenv("SMTP_PASS"),"from":os.getenv("SMTP_FROM") or os.getenv("SMTP_USER")} if os.getenv("SMTP_HOST") else None)
+    if not cfg:print("MAIL not configured:",subj);return False
+    import smtplib;from email.message import EmailMessage;from email.utils import formataddr
+    m=EmailMessage();m["From"]=formataddr((from_name,cfg["from"])) if from_name else cfg["from"];m["To"]=to;m["Subject"]=subj;m.set_content(body)
+    if reply_to:m["Reply-To"]=reply_to
+    if html:m.add_alternative(html,subtype="html")
     if att:m.add_attachment(att[1],maintype="application",subtype="pdf",filename=att[0])
-    with smtplib.SMTP(h,int(os.getenv("SMTP_PORT","587"))) as s:
-        s.starttls();s.login(os.getenv("SMTP_USER"),os.getenv("SMTP_PASS"));s.send_message(m)
+    port=int(cfg["port"])
+    if port==465:
+        with smtplib.SMTP_SSL(cfg["host"],port,timeout=30) as s:
+            s.login(cfg["user"],cfg["password"]);s.send_message(m)
+    else:
+        with smtplib.SMTP(cfg["host"],port,timeout=30) as s:
+            s.starttls();s.login(cfg["user"],cfg["password"]);s.send_message(m)
     return True
+def gym_smtp(db,gid):
+    r=db.scalar(select(GymMail).where(GymMail.gym_id==gid))
+    return {"host":r.host,"port":r.port,"user":r.username,"password":_fernet().decrypt(r.password.encode()).decode(),"from":r.from_addr} if r else None
+def report_mailer_for(db,g):
+    """The report goes TO the owner's registered address. It is sent FROM the gym's own mailbox when connected;
+    otherwise through the platform relay, labelled with the gym's name, with Reply-To set to the owner
+    (a relay cannot honestly send "as" gyma@gmail.com: that fails SPF/DKIM and lands in spam)."""
+    smtp=gym_smtp(db,g.id);owner_to,_=daily_report.owner_email(db,g)
+    def send(to,subject,text,html):
+        return mail(to,subject,text,html=html,smtp=smtp,from_name=None if smtp else f"{g.name} via GymPilot",reply_to=None if smtp else owner_to)
+    return send
+def report_due(db,g):
+    daily_report.deliver_due(db,g,report_mailer_for(db,g))
+    daily_report.deliver_whatsapp_due(db,g,wa_post)
 @router.post("/auth/forgot")
 def forgot(b:PasswordResetRequest,db=Depends(get_db)):
     throttle("fg"+b.email);u=db.scalar(select(User).where(User.email==b.email));out={"ok":True}
     if u:
         t=secrets.token_urlsafe(24);db.add(ResetTok(user_id=u.id,h=sha(t),exp=now()+dt.timedelta(minutes=30)));db.commit()
-        try:mail(u.email,"GymPilot password reset",f"Reset link (valid 30 min): {os.getenv('PUBLIC_URL','')}/?reset={t}")
+        try:mail(u.email,"GymPilot password reset",f"Reset link (valid 30 min): {runtime.mail_base_url()}/?reset={t}")
         except Exception as e:print("mail err",e)
         if os.getenv("DEV_RESET")=="1":out["dev_token"]=t
     return out
@@ -962,12 +1069,13 @@ def reset(b:PasswordReset,db=Depends(get_db)):
 def me_find(db,pid,phone):
     g=db.scalar(select(Gym).where(Gym.public_id==pid));m=db.scalar(select(Member).where(Member.gym_id==g.id,Member.phone==phone_of(phone))) if g else None
     if not m:raise HTTPException(404,"Not found")
+    member_side_active(db,g.id)
     return g,m
 @router.post("/me/otp")
 def me_otp(b:MemberOtpRequest,db=Depends(get_db)):
     g,m=me_find(db,b.public_id,b.phone);rl("me"+m.phone,3,600);c=f"{secrets.randbelow(10**6):06d}"
     db.add(Otp(gym_id=g.id,phone=m.phone,code=sha(c),exp=now()+dt.timedelta(minutes=5)));db.commit()
-    if os.getenv("OTP_MOCK","1")=="1":return {"otp":c}
+    if otp_mock():return {"otp":c}
     send_wa(m,g,f"Your login code is {c}");return {"sent":True}
 @router.post("/me/verify")
 def me_verify(b:MemberOtpVerify,db=Depends(get_db)):
@@ -982,6 +1090,7 @@ def me(req:Request,db=Depends(get_db)):
         k,mid,gid,exp,sig=req.headers.get("x-session","").split(".");assert k=="M" and hmac.compare_digest(sig,sign(f"M.{mid}.{gid}.{exp}")) and int(exp)>time.time()
         m=db.get(Member,int(mid));assert m and m.gym_id==int(gid)
     except Exception:raise HTTPException(401,"Session invalid")
+    member_side_active(db,m.gym_id)
     g=db.get(Gym,m.gym_id);t=today()
     return {"gym":g.name,"name":m.name,"plan":m.plan,"expiry":str(m.expiry),"days_left":(m.expiry-t).days,"status":"Active" if m.expiry>=t else "Expired","last_visit":str(m.last_visit or ""),
       "payments":[{"amount":p.amount,"method":p.method,"date":str(p.paid_on)} for p in db.scalars(select(Payment).where(Payment.member_id==m.id).order_by(Payment.id.desc()).limit(10))],
@@ -996,9 +1105,10 @@ def member_from_session(req,db):
         if not member or member.gym_id!=int(gid):raise ValueError
         gym=db.get(Gym,member.gym_id)
         if not gym:raise ValueError
-        return member,gym
     except (ValueError,TypeError):
         raise HTTPException(401,"Member session invalid or expired")
+    member_side_active(db,gym.id)
+    return member,gym
 
 def member_ticket_view(ticket,member=None):
     return {"id":ticket.id,"subject":ticket.subject,"description":ticket.description,"status":ticket.status,
@@ -1096,12 +1206,43 @@ def wa_verify(request:Request):
     q=request.query_params;v=os.getenv("WA_VERIFY_TOKEN")
     if v and hmac.compare_digest(q.get("hub.verify_token",""),v):return Response(q.get("hub.challenge",""),media_type="text/plain")
     raise HTTPException(403)
+def handle_inbound(db,msg,phone_number_id=""):
+    """A member replied on WhatsApp: STOP opts out, anything else is logged and the owner is told.
+
+    Replies also stop pending calls to that member (they have just answered us).
+    """
+    sender="".join(c for c in str(msg.get("from","")) if c.isdigit())
+    if not sender:return None
+    text=((msg.get("text") or {}).get("body") or (msg.get("button") or {}).get("text") or "").strip()
+    ms=list(db.scalars(select(Member).where(Member.phone==sender)))
+    if phone_number_id:   # a gym with its own WhatsApp number owns the replies sent to it
+        own=[w.gym_id for w in db.scalars(select(GymWA).where(GymWA.phone_number_id==phone_number_id))]
+        if own:ms=[m for m in ms if m.gym_id in own]
+    if not ms:return None
+    def last_sent(m):
+        j=db.scalar(select(Job).where(Job.member_id==m.id,Job.kind=="WA",Job.dispatched_at.is_not(None)).order_by(Job.dispatched_at.desc()))
+        return j.dispatched_at if j else dt.datetime.min
+    m=max(ms,key=last_sent);g=db.get(Gym,m.gym_id);kind=reminders.classify_reply(text)
+    if kind=="STOP":
+        for other in ms:   # ms is already limited to the gym when it uses its own number
+            if other.id!=m.id:
+                other.opted_out=True
+                for j in db.scalars(select(Job).where(Job.member_id==other.id,Job.status.in_(("PENDING","RETRYING")))):j.status="CANCELLED"
+        m.opted_out=True
+        for j in db.scalars(select(Job).where(Job.member_id==m.id,Job.status.in_(("PENDING","RETRYING")))):j.status="CANCELLED"
+        record_audit(db,actor_role="MEMBER",gym_id=g.id,action="MEMBER_MESSAGING_OPTED_OUT",entity="member",entity_id=m.id,after={"opted_out":True,"via":"whatsapp_reply"})
+        notify(db,g.id,f"{m.name} replied STOP and has been opted out of messages and calls.","INFO")
+    else:
+        record_member_response(db,g,m,text or "(reply)")
+        notify(db,g.id,f"{m.name} wants to renew: \"{text[:80]}\"" if kind=="RENEW" else f"{m.name} replied: \"{text[:100]}\"","ALERT" if kind=="RENEW" else "INFO")
+    return kind
 @router.post("/webhooks/whatsapp")
 async def wa_hook(req:Request,db=Depends(get_db)):
     body=await req.body();sec=os.getenv("WA_APP_SECRET","")
     if not sec or not hmac.compare_digest("sha256="+hmac.new(sec.encode(),body,hashlib.sha256).hexdigest(),req.headers.get("x-hub-signature-256","")):raise HTTPException(403,"Bad signature")
     for ent in json.loads(body).get("entry",[]):
         for ch in ent.get("changes",[]):
+            for msg in ch.get("value",{}).get("messages",[]) or []:handle_inbound(db,msg,(ch.get("value",{}).get("metadata") or {}).get("phone_number_id",""))
             for st in ch.get("value",{}).get("statuses",[]):
                 j=db.scalar(select(Job).where(Job.provider.endswith(":"+st.get("id","~"))))
                 if not j:continue
@@ -1109,71 +1250,6 @@ async def wa_hook(req:Request,db=Depends(get_db)):
                     j.status="FAILED";j.error=((st.get("errors") or [{}])[0].get("title") or "failed")[:200];notify(db,j.gym_id,f"WhatsApp delivery failed: {j.error}","ALERT")
                 elif st.get("status") in("delivered","read"):j.error=st["status"]
     db.commit();return {"ok":True}
-@router.post("/webhooks/call")
-async def call_hook(req:Request,db=Depends(get_db)):
-    content_type=req.headers.get("content-type","").split(";",1)[0].strip().lower()
-    try:
-        if content_type=="application/json":
-            payload=await req.json()
-            if not isinstance(payload,dict):raise HTTPException(400,"Invalid callback payload")
-        elif content_type in("application/x-www-form-urlencoded","multipart/form-data"):
-            form=await req.form()
-            payload={key:value for key,value in form.items()}
-        else:
-            raise HTTPException(415,"Unsupported callback content type")
-    except (ValueError,UnicodeDecodeError):
-        raise HTTPException(400,"Invalid callback payload") from None
-    fields={str(key).casefold():value for key,value in payload.items()}
-    call_sid=str(fields.get("callsid","")).strip()
-    status=str(fields.get("status","")).strip().casefold()
-    if not call_sid or not status:raise HTTPException(400,"CallSid and Status are required")
-
-    token=req.query_params.get("token","")
-    signed_job_id=None
-    if token:
-        try:signed_job_id=int(token.split(".",1)[0])
-        except (TypeError,ValueError):raise HTTPException(403,"Invalid callback token") from None
-        if not valid_exotel_callback_token(token,signed_job_id):raise HTTPException(403,"Invalid callback token")
-    else:
-        # Accept the previous shared-secret URL only for calls already in flight during rollout.
-        configured_secret=os.getenv("EXOTEL_WEBHOOK_SECRET","")
-        legacy_secret=req.query_params.get("secret","")
-        if not configured_secret or not hmac.compare_digest(legacy_secret,configured_secret):
-            raise HTTPException(403,"Invalid callback token")
-
-    job=db.scalar(select(Job).where(Job.provider=="exotel:"+call_sid))
-    if not job or (signed_job_id is not None and job.id!=signed_job_id):
-        raise HTTPException(404,"Call SID not found")
-    if job.kind!="CALL":raise HTTPException(404,"Call SID not found")
-    if job.status!="DISPATCHED":
-        return {"ok":True,"duplicate":True,"status":job.status}
-
-    in_progress_statuses={"initiated","queued","ringing","in-progress","in_progress"}
-    successful_statuses={"completed"}
-    failed_statuses={"failed","busy","no-answer","canceled","cancelled"}
-    if status in in_progress_statuses:
-        job.provider_status=status
-    elif status in successful_statuses:
-        job.status="SENT"
-        job.provider_status=status
-        job.error=""
-    elif status in failed_statuses:
-        job.provider_status=status
-        job.error=f"Exotel call {status}"
-        if job.tries<2:
-            job.tries+=1
-            job.status="RETRYING"
-            job.run_at=now()+dt.timedelta(hours=1)
-        else:
-            job.status="FAILED"
-            notify(db,job.gym_id,f"Call failed ({status})","ALERT")
-    else:
-        job.provider_status=status[:80]
-        db.commit()
-        return {"ok":True,"ignored":True,"status":status}
-    db.commit()
-    return {"ok":True,"status":job.status}
-
 # ================= v5: MFA, email verification, AI assistant, monthly report, per-gym WhatsApp =================
 # ---- MFA (TOTP, RFC 6238, works with Google Authenticator/Authy) ----
 def totp(secret,at=None):
@@ -1207,7 +1283,7 @@ def mfa_disable(b:MfaCode,usr=Depends(cur),db=Depends(get_db)):
 def send_verify(db,u):
     t=secrets.token_urlsafe(24);db.add(EV(user_id=u.id,h=sha(t)));db.commit()
     if os.getenv("DEV_RESET")=="1":print("DEV verify token:",t)
-    try:mail(u.email,"Verify your GymPilot email",f"Verify: {os.getenv('PUBLIC_URL','')}/?verify={t}")
+    try:mail(u.email,"Verify your GymPilot email",f"Verify: {runtime.mail_base_url()}/?verify={t}")
     except Exception as e:print("mail err",e)
 def gym_verified(db,g):
     if os.getenv("REQUIRE_EMAIL_VERIFY","0")!="1":return True
@@ -1309,23 +1385,55 @@ def mr_get(month:str,g=Depends(owner),db=Depends(get_db)):
 def _fernet():
     from cryptography.fernet import Fernet
     return Fernet(os.getenv("ENC_KEY") or base64.urlsafe_b64encode(hashlib.sha256(("enc"+SECRET).encode()).digest()))
+def wa_ready(gid):
+    """True when this gym has connected its own WhatsApp number (or dev mock mode is on)."""
+    with SL() as s:return bool(s.scalar(select(GymWA.id).where(GymWA.gym_id==gid))) or os.getenv("WA_MOCK")=="1"
 def wa_cfg(gid):
     with SL() as s:
         r=s.scalar(select(GymWA).where(GymWA.gym_id==gid))
         return (_fernet().decrypt(r.token.encode()).decode(),r.phone_number_id,r.template) if r else None   # decrypt error -> job fails (never falls back to another number)
 @router.put("/whatsapp")
 def wa_set(b:WhatsAppConfig,g=Depends(owner),db=Depends(get_db)):
+    shown,vname="",""
     if os.getenv("WA_SKIP_CHECK")!="1":
-        try:requests.get(f"https://graph.facebook.com/v23.0/{b.phone_number_id.strip()}",params={"fields":"display_phone_number"},headers={"Authorization":"Bearer "+b.token.strip()},timeout=15).raise_for_status()
+        try:
+            r=requests.get(f"https://graph.facebook.com/v23.0/{b.phone_number_id.strip()}",params={"fields":"display_phone_number,verified_name"},headers={"Authorization":"Bearer "+b.token.strip()},timeout=15);r.raise_for_status()
+            shown=r.json().get("display_phone_number","");vname=r.json().get("verified_name","")
         except Exception:raise HTTPException(400,"Meta rejected these credentials")
     enc=_fernet().encrypt(b.token.strip().encode()).decode();r=db.scalar(select(GymWA).where(GymWA.gym_id==g.id))
-    if r:r.phone_number_id=b.phone_number_id.strip();r.token=enc;r.template=b.template.strip() or "gym_alert"
-    else:db.add(GymWA(gym_id=g.id,phone_number_id=b.phone_number_id.strip(),token=enc,template=b.template.strip() or "gym_alert"))
-    db.commit();return {"ok":True}
+    if r:r.phone_number_id=b.phone_number_id.strip();r.token=enc;r.template=b.template.strip() or "gym_alert";r.display_phone=shown;r.verified_name=vname
+    else:db.add(GymWA(gym_id=g.id,phone_number_id=b.phone_number_id.strip(),token=enc,template=b.template.strip() or "gym_alert",display_phone=shown,verified_name=vname))
+    db.commit();return {"ok":True,"number":shown}
 @router.get("/whatsapp")
 def wa_get(g=Depends(owner),db=Depends(get_db)):
     r=db.scalar(select(GymWA).where(GymWA.gym_id==g.id))
-    return {"using":"gym's own number" if r else "platform number","phone_number_id":r.phone_number_id if r else "","template":r.template if r else ""}   # token never returned
+    return {"connected":bool(r),"using":f"your own number {r.display_phone or r.phone_number_id}" if r else "not connected: no WhatsApp messages are sent until you connect your own number",
+            "number":r.display_phone if r else "","verified_name":r.verified_name if r else "","phone_number_id":r.phone_number_id if r else "","template":r.template if r else ""}   # token never returned
+@router.put("/report-mail")
+def report_mail_set(b:ReportMailConfig,g=Depends(owner),db=Depends(get_db)):
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",b.from_addr.strip()):raise HTTPException(400,"Enter a valid From e-mail address")
+    if os.getenv("MAIL_SKIP_CHECK")!="1":
+        import smtplib
+        try:
+            with (smtplib.SMTP_SSL(b.host.strip(),b.port,timeout=15) if b.port==465 else smtplib.SMTP(b.host.strip(),b.port,timeout=15)) as s:
+                if b.port!=465:s.starttls()
+                s.login(b.username.strip(),b.password)
+        except Exception:raise HTTPException(400,"Could not sign in to that mailbox. Check the host, port, username and app password.")
+    enc=_fernet().encrypt(b.password.encode()).decode();r=db.scalar(select(GymMail).where(GymMail.gym_id==g.id))
+    vals=dict(host=b.host.strip(),port=b.port,username=b.username.strip(),password=enc,from_addr=b.from_addr.strip())
+    if r:
+        for k,v in vals.items():setattr(r,k,v)
+    else:db.add(GymMail(gym_id=g.id,**vals))
+    db.commit();return {"ok":True}
+@router.get("/report-mail")
+def report_mail_get(g=Depends(owner),db=Depends(get_db)):
+    r=db.scalar(select(GymMail).where(GymMail.gym_id==g.id));to,src=daily_report.owner_email(db,g)
+    return {"own_mailbox":bool(r),"from":r.from_addr if r else "","host":r.host if r else "","to":to,"to_source":src,"enabled":bool(g.report_on)}
+@router.delete("/report-mail")
+def report_mail_del(g=Depends(owner),db=Depends(get_db)):
+    r=db.scalar(select(GymMail).where(GymMail.gym_id==g.id))
+    if r:db.delete(r);db.commit()
+    return {"ok":True}
 @router.delete("/whatsapp")
 def wa_del(g=Depends(owner),db=Depends(get_db)):
     r=db.scalar(select(GymWA).where(GymWA.gym_id==g.id))

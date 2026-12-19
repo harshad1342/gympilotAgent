@@ -9,6 +9,7 @@ from sqlalchemy import (
     Integer,
     LargeBinary,
     String,
+    Text,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped
@@ -31,6 +32,12 @@ class Gym(Base):
     q_end: Mapped[int] = col(Integer, default=20)
     inactive_days: Mapped[int] = col(Integer, default=7)
     call_limit: Mapped[int] = col(Integer, default=200)
+    # v6: nightly owner report. Empty report_email means "use the owner's login email".
+    report_on: Mapped[bool] = col(Boolean, default=True, server_default="1")
+    report_email: Mapped[str] = col(String, default="", server_default="")
+    # Owner WhatsApp number (91XXXXXXXXXX) for the nightly summary. Empty = not sent.
+    report_phone: Mapped[str] = col(String, default="", server_default="")
+    google_sheet_id: Mapped[str] = col(String, default="", server_default="")
 
 
 class User(Base):
@@ -59,6 +66,10 @@ class Member(Base):
     consent_wa: Mapped[bool] = col(Boolean, default=False)
     consent_call: Mapped[bool] = col(Boolean, default=False)
     opted_out: Mapped[bool] = col(Boolean, default=False)
+    # v6: last time the member answered us (WhatsApp reply, IVR key, or a call outcome logged by staff).
+    last_response_at: Mapped[dt.datetime | None] = col(DateTime, nullable=True)
+    last_response_text: Mapped[str] = col(String, default="", server_default="")
+    language: Mapped[str] = col(String, default="", server_default="")  # hi / gu / en
 
 
 class Payment(Base):
@@ -107,6 +118,7 @@ class Job(Base):
     dispatch_started_at: Mapped[dt.datetime | None] = col(DateTime, nullable=True)
     dispatched_at: Mapped[dt.datetime | None] = col(DateTime, nullable=True)
     provider_status: Mapped[str] = col(default="")
+    duration: Mapped[int | None] = col(Integer, nullable=True)  # call seconds, from Exotel
 
 
 class StaffPerm(Base):
@@ -137,19 +149,6 @@ class Notif(Base):
     created: Mapped[dt.datetime] = col(DateTime, default=now)
 
 
-class Enq(Base):
-    __tablename__ = "enquiries"
-
-    id: Mapped[int] = col(Integer, primary_key=True)
-    gym_id: Mapped[int] = col(Integer, index=True)
-    name: Mapped[str] = col()
-    phone: Mapped[str] = col()
-    plan: Mapped[str] = col()
-    cw: Mapped[bool] = col(Boolean, default=False)
-    cc: Mapped[bool] = col(Boolean, default=False)
-    status: Mapped[str] = col(default="PENDING")
-
-
 class Qr(Base):
     __tablename__ = "qr_tokens"
 
@@ -175,8 +174,10 @@ class SubPlan(Base):
 
     id: Mapped[int] = col(Integer, primary_key=True)
     name: Mapped[str] = col()
+    # v9: a plan has ONE billing cycle ("monthly" or "yearly") and ONE price for that cycle.
     price: Mapped[int] = col(Integer)
-    member_limit: Mapped[int] = col(Integer)
+    member_limit: Mapped[int] = col(Integer)   # legacy, always 0 (= unlimited)
+    billing_cycle: Mapped[str] = col(String, default="monthly", server_default="monthly")
 
 
 class GymSub(Base):
@@ -223,6 +224,7 @@ class SubscriptionPayment(Base):
     amount_paise: Mapped[int] = col(Integer)
     reference_id: Mapped[str] = col(unique=True)
     gateway_link_id: Mapped[str | None] = col(nullable=True, unique=True)
+    gateway_order_id: Mapped[str | None] = col(nullable=True, unique=True)
     gateway_payment_id: Mapped[str] = col(default="")
     status: Mapped[str] = col(default="CREATING", index=True)
     created_at: Mapped[dt.datetime] = col(DateTime, default=now)
@@ -260,16 +262,6 @@ class IntegrationEvent(Base):
     phone: Mapped[str] = col(default="")
     detail: Mapped[str] = col(default="")
     created_at: Mapped[dt.datetime] = col(DateTime, default=now)
-
-
-class Sheet(Base):
-    __tablename__ = "sheets"
-
-    id: Mapped[int] = col(Integer, primary_key=True)
-    gym_id: Mapped[int] = col(Integer, unique=True)
-    sheet_id: Mapped[str] = col()
-    last_sync: Mapped[dt.datetime | None] = col(DateTime, nullable=True)
-    error: Mapped[str] = col(default="")
 
 
 class Branch(Base):
@@ -336,6 +328,21 @@ class GymWA(Base):
     phone_number_id: Mapped[str] = col()
     token: Mapped[str] = col()
     template: Mapped[str] = col(default="gym_alert")
+    display_phone: Mapped[str] = col(String, default="", server_default="")   # the number Meta says this account sends from
+    verified_name: Mapped[str] = col(String, default="", server_default="")
+
+
+class GymMail(Base):
+    """Optional: the gym's own mailbox for the daily report (password encrypted)."""
+    __tablename__ = "gym_mail"
+
+    id: Mapped[int] = col(Integer, primary_key=True)
+    gym_id: Mapped[int] = col(Integer, unique=True)
+    host: Mapped[str] = col()
+    port: Mapped[int] = col(Integer, default=587)
+    username: Mapped[str] = col()
+    password: Mapped[str] = col()
+    from_addr: Mapped[str] = col()
 
 
 class SupportTicket(Base):
@@ -384,3 +391,176 @@ class GymMemberTicketMessage(Base):
     user_id: Mapped[int | None] = col(Integer, ForeignKey("users.id"), nullable=True)
     body: Mapped[str] = col()
     created_at: Mapped[dt.datetime] = col(DateTime, default=now)
+
+
+class DailyReport(Base):
+    """One row per gym per day: makes the nightly owner report idempotent and auditable."""
+
+    __tablename__ = "daily_reports"
+    __table_args__ = (UniqueConstraint("gym_id", "report_date", name="uq_daily_reports_gym_day"),)
+
+    id: Mapped[int] = col(Integer, primary_key=True)
+    gym_id: Mapped[int] = col(Integer, ForeignKey("gyms.id"), index=True)
+    report_date: Mapped[dt.date] = col(Date)
+    recipient: Mapped[str] = col(default="")
+    channel: Mapped[str] = col(default="smtp")
+    status: Mapped[str] = col(default="PENDING")
+    attempts: Mapped[int] = col(Integer, default=0)
+    error: Mapped[str] = col(default="")
+    subject: Mapped[str] = col(default="")
+    body_text: Mapped[str] = col(Text, default="")
+    body_html: Mapped[str] = col(Text, default="")
+    created: Mapped[dt.datetime] = col(DateTime, default=now)
+    updated: Mapped[dt.datetime] = col(DateTime, default=now, onupdate=now)
+
+
+class OwnerWaReport(Base):
+    """One WhatsApp owner summary per gym per day (kept apart from the e-mail log)."""
+
+    __tablename__ = "owner_wa_reports"
+    __table_args__ = (UniqueConstraint("gym_id", "report_date", name="uq_owner_wa_reports_gym_day"),)
+
+    id: Mapped[int] = col(Integer, primary_key=True)
+    gym_id: Mapped[int] = col(Integer, ForeignKey("gyms.id"), index=True)
+    report_date: Mapped[dt.date] = col(Date)
+    status: Mapped[str] = col(default="PENDING")
+    attempts: Mapped[int] = col(Integer, default=0)
+    error: Mapped[str] = col(default="")
+    updated: Mapped[dt.datetime] = col(DateTime, default=now, onupdate=now)
+
+
+class GymPhoto(Base):
+    """One row per profile photo a gym owner uploads. The image itself lives in the owner's Google Drive."""
+    __tablename__ = "gym_photos"
+
+    id: Mapped[int] = col(Integer, primary_key=True)
+    gym_id: Mapped[int] = col(Integer, ForeignKey("gyms.id"), index=True)
+    uploaded_by: Mapped[str] = col(default="")
+    file_name: Mapped[str] = col()
+    drive_file_id: Mapped[str] = col(default="")
+    drive_url: Mapped[str] = col(default="")
+    mime: Mapped[str] = col(default="")
+    size_bytes: Mapped[int] = col(Integer, default=0)
+    is_current: Mapped[bool] = col(Boolean, default=False)
+    uploaded_at: Mapped[dt.datetime] = col(DateTime, default=now)
+
+
+class DriveConnection(Base):  # sheet_id/sheet_url: the live Google Sheet
+    __tablename__ = "google_drive_connections"
+
+    id: Mapped[int] = col(Integer, primary_key=True)
+    gym_id: Mapped[int] = col(Integer, ForeignKey("gyms.id"), unique=True)
+    email: Mapped[str] = col(default="")
+    account_id: Mapped[str] = col(default="")
+    access_token: Mapped[str] = col(Text, default="")  # Fernet encrypted
+    refresh_token: Mapped[str] = col(Text, default="")  # Fernet encrypted
+    token_expiry: Mapped[dt.datetime | None] = col(DateTime, nullable=True)
+    root_folder_id: Mapped[str] = col(default="")
+    sheet_id: Mapped[str] = col(default="", server_default="")
+    sheet_url: Mapped[str] = col(default="", server_default="")
+    status: Mapped[str] = col(default="NOT_CONNECTED")
+    nonce: Mapped[str] = col(default="")
+    enabled: Mapped[bool] = col(Boolean, default=False)
+    timezone: Mapped[str] = col(default="Asia/Kolkata")
+    report_time: Mapped[str] = col(default="23:59")
+    connected_at: Mapped[dt.datetime | None] = col(DateTime, nullable=True)
+    last_sync_at: Mapped[dt.datetime | None] = col(DateTime, nullable=True)
+
+
+class DriveFolder(Base):
+    __tablename__ = "google_drive_folders"
+    __table_args__ = (UniqueConstraint("gym_id", "key", name="uq_drive_folder"),)
+
+    id: Mapped[int] = col(Integer, primary_key=True)
+    gym_id: Mapped[int] = col(Integer, ForeignKey("gyms.id"), index=True)
+    key: Mapped[str] = col()
+    name: Mapped[str] = col()
+    folder_id: Mapped[str] = col(default="")
+    parent_id: Mapped[str] = col(default="")
+
+
+class DriveSync(Base):
+    __tablename__ = "google_drive_sync_logs"
+    __table_args__ = (UniqueConstraint("gym_id", "day", name="uq_drive_sync_day"),)
+
+    id: Mapped[int] = col(Integer, primary_key=True)
+    gym_id: Mapped[int] = col(Integer, ForeignKey("gyms.id"), index=True)
+    day: Mapped[dt.date] = col(Date)
+    status: Mapped[str] = col(default="NEW")
+    file_id: Mapped[str] = col(default="")
+    file_name: Mapped[str] = col(default="")
+    url: Mapped[str] = col(default="")
+    counts: Mapped[str] = col(Text, default="{}")
+    error: Mapped[str] = col(default="")
+    attempts: Mapped[int] = col(Integer, default=0)
+    next_retry: Mapped[dt.datetime | None] = col(DateTime, nullable=True)
+    started_at: Mapped[dt.datetime | None] = col(DateTime, nullable=True)
+    completed_at: Mapped[dt.datetime | None] = col(DateTime, nullable=True)
+
+
+class VoiceTemplate(Base):
+    __tablename__ = "voice_message_templates"
+    __table_args__ = (UniqueConstraint("gym_id", "purpose", "language", name="uq_voice_template"),)
+
+    id: Mapped[int] = col(Integer, primary_key=True)
+    gym_id: Mapped[int] = col(Integer, ForeignKey("gyms.id"), index=True)
+    purpose: Mapped[str] = col()
+    language: Mapped[str] = col()
+    text: Mapped[str] = col(Text)
+    audio_url: Mapped[str] = col(default="")
+
+
+class GymLogo(Base):
+    __tablename__ = "gym_logos"
+
+    id: Mapped[int] = col(Integer, primary_key=True)
+    gym_id: Mapped[int] = col(Integer, ForeignKey("gyms.id"), unique=True)
+    mime: Mapped[str] = col(default="image/png")
+    data: Mapped[bytes] = col(LargeBinary)
+
+
+class ExotelSettings(Base):
+    """One gym's own Exotel account. Key and token are Fernet-encrypted."""
+
+    __tablename__ = "gym_exotel_settings"
+
+    id: Mapped[int] = col(Integer, primary_key=True)
+    gym_id: Mapped[int] = col(Integer, ForeignKey("gyms.id"), unique=True)
+    is_enabled: Mapped[bool] = col(Boolean, default=False)
+    exotel_sid: Mapped[str] = col(String, unique=True)
+    encrypted_api_key: Mapped[str] = col(Text)
+    encrypted_api_token: Mapped[str] = col(Text)
+    caller_id: Mapped[str] = col(default="")
+    region: Mapped[str] = col(default="in")
+    flow_configuration: Mapped[str] = col(Text, default="{}")
+    default_language: Mapped[str] = col(default="hi")
+    call_start_hour: Mapped[int] = col(Integer, default=10)
+    call_end_hour: Mapped[int] = col(Integer, default=19)
+    timezone: Mapped[str] = col(default="Asia/Kolkata")
+    max_calls_per_member_per_day: Mapped[int] = col(Integer, default=1)
+    max_retries: Mapped[int] = col(Integer, default=2)
+    connection_status: Mapped[str] = col(default="NOT_CONFIGURED")
+    status_detail: Mapped[str] = col(default="")
+    last_tested_at: Mapped[dt.datetime | None] = col(DateTime, nullable=True)
+    created_at: Mapped[dt.datetime] = col(DateTime, default=now)
+    updated_at: Mapped[dt.datetime] = col(DateTime, default=now, onupdate=now)
+
+
+class ExotelCallAttempt(Base):
+    """One row per dial, including retries: call history, usage and daily limits."""
+
+    __tablename__ = "exotel_call_attempts"
+    __table_args__ = (Index("ix_exotel_attempts_gym_started", "gym_id", "started_at"),)
+
+    id: Mapped[int] = col(Integer, primary_key=True)
+    gym_id: Mapped[int] = col(Integer, ForeignKey("gyms.id"))
+    job_id: Mapped[int] = col(Integer, ForeignKey("jobs.id"), index=True)
+    member_id: Mapped[int] = col(Integer, ForeignKey("members.id"))
+    sid: Mapped[str] = col(default="", index=True)
+    status: Mapped[str] = col(default="submitting")
+    language: Mapped[str] = col(default="")
+    retry_number: Mapped[int] = col(Integer, default=0)
+    duration: Mapped[int | None] = col(Integer, nullable=True)
+    error: Mapped[str] = col(default="")
+    started_at: Mapped[dt.datetime] = col(DateTime, default=now)
+    completed_at: Mapped[dt.datetime | None] = col(DateTime, nullable=True)

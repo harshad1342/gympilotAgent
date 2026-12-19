@@ -1,8 +1,13 @@
 .env
 .venv/
 venv/
-gympilotvenv/
+gymvenv/
 __pycache__/
 *.py[cod]
 gympilot.db
-alembic/
+
+.pytest_cache/
+*.db
+
+secrets/
+.env.bak

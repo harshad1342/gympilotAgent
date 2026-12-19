@@ -1,18 +1,19 @@
 import datetime as dt
 import hmac
+import re
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 import extras
 from app import (
+    notify,
     PLANS,
     IST,
     add_months,
     cur,
     date_range,
-    emit,
     hp,
     master,
     mask,
@@ -28,6 +29,8 @@ from app import (
     tokres,
     user_permissions,
 )
+from gympilot_core import daily_report, reminders
+from gympilot_core import google_sheets
 from gympilot_core.audit import record_audit
 from gympilot_core.database import get_db
 from gympilot_core.models import (
@@ -42,7 +45,7 @@ from gympilot_core.models import (
     Payment,
     User,
 )
-from gympilot_core.schemas import GymSettings, Login, MemberCreate, PaymentRecord, RegisterGym
+from gympilot_core.schemas import GymSettings, Login, MemberCreate, MemberResponse, PaymentRecord, RegisterGym
 
 router = APIRouter()
 
@@ -98,7 +101,7 @@ def add_member(
 ):
     if b.plan not in PLANS:
         raise HTTPException(400, "Bad plan")
-    extras.check_limit(db, gym)
+    extras.require_active_plan(db, gym)   # plans have unlimited members; only an active plan is required
     if b.transaction_id and db.scalar(
         select(Payment.id).where(Payment.transaction_id == b.transaction_id)
     ):
@@ -153,17 +156,8 @@ def add_member(
         after={"code": member.code, "plan": member.plan, "expiry": str(member.expiry)},
     )
     db.commit()
-    emit(
-        "MEMBER_CREATED",
-        gym_id=gym.id,
-        member_id=member.id,
-        gym=gym.name,
-        public_id=gym.public_id,
-        member=member.name,
-        phone=mask(member.phone),
-        detail=f"{member.plan} till {member.expiry} Rs{b.amount}",
-    )
-    return {"id": member.id, "code": member.code}
+    sheet_sync = sync_google_sheet(db, gym, member)
+    return {"id": member.id, "code": member.code, "sheet_sync": sheet_sync}
 
 
 def mine(db: Session, gym: Gym, member_id: int) -> Member:
@@ -224,6 +218,7 @@ def members(
             "wa": member.consent_wa,
             "call": member.consent_call,
             "opted_out": member.opted_out,
+            "last_response": member.last_response_text or "",
         }
         for member in db.scalars(
             select(Member).where(*clauses).order_by(Member.id.desc())
@@ -266,6 +261,8 @@ def member_detail(
         "consent_wa": member.consent_wa,
         "consent_call": member.consent_call,
         "opted_out": member.opted_out,
+        "last_response_at": member.last_response_at.isoformat() if member.last_response_at else "",
+        "last_response": member.last_response_text or "",
         "branch": branch.name if branch else "",
         "payments": [
             {
@@ -324,18 +321,18 @@ def pay(
     member.expiry = add_months(base, PLANS[b.plan])
     member.plan = b.plan
     member.amount = b.amount
-    db.add(
-        Payment(
-            gym_id=gym.id,
-            member_id=member.id,
-            amount=b.amount,
-            method=b.method,
-            upi_id=b.upi_id,
-            upi_app=b.upi_app,
-            transaction_id=b.transaction_id or None,
-            paid_on=today(),
-        )
+    payment = Payment(
+        gym_id=gym.id,
+        member_id=member.id,
+        amount=b.amount,
+        method=b.method,
+        upi_id=b.upi_id,
+        upi_app=b.upi_app,
+        transaction_id=b.transaction_id or None,
+        paid_on=today(),
     )
+    db.add(payment)
+    db.flush()
     for job in db.scalars(
         select(Job).where(
             Job.member_id == member.id,
@@ -363,23 +360,13 @@ def pay(
         after={"plan": member.plan, "expiry": str(member.expiry), "amount": member.amount},
     )
     db.commit()
-    emit(
-        "PAYMENT",
-        gym_id=gym.id,
-        member_id=member.id,
-        gym=gym.name,
-        public_id=gym.public_id,
-        member=member.name,
-        phone=mask(member.phone),
-        detail=f"{b.plan} Rs{b.amount} new expiry {member.expiry}",
-    )
-    return {"expiry": str(member.expiry)}
+    sheet_sync = sync_google_sheet(db, gym, member, payment)
+    return {"expiry": str(member.expiry), "sheet_sync": sheet_sync}
 
 
 @router.post("/members/{member_id}/checkin")
 def checkin(
     member_id: int,
-    background_tasks: BackgroundTasks,
     gym: Gym = Depends(owner),
     user: User = Depends(cur),
     db: Session = Depends(get_db),
@@ -399,7 +386,7 @@ def checkin(
     for job in db.scalars(
         select(Job).where(
             Job.member_id == member.id,
-            Job.purpose == "INACT",
+            Job.purpose.in_(("INACT", "INACT2")),
             Job.status.in_(("PENDING", "RETRYING")),
         )
     ):
@@ -414,17 +401,6 @@ def checkin(
         after={"day": str(current_day), "source": "owner_or_staff"},
     )
     db.commit()
-    background_tasks.add_task(extras.sync_for_gym, gym.id)
-    emit(
-        "CHECKIN",
-        gym_id=gym.id,
-        member_id=member.id,
-        gym=gym.name,
-        public_id=gym.public_id,
-        member=member.name,
-        phone=mask(member.phone),
-        detail=str(current_day),
-    )
     return {"ok": True}
 
 
@@ -479,12 +455,52 @@ def optin(
     return {"ok": True}
 
 
+@router.post("/members/{member_id}/response")
+def log_response(
+    member_id: int,
+    b: MemberResponse,
+    gym: Gym = Depends(owner),
+    user: User = Depends(cur),
+    db: Session = Depends(get_db),
+):
+    """Record why a member has not been coming (e.g. after the agent's call).
+
+    Stops any pending calls to that member, so nobody is phoned twice about the same absence.
+    """
+    member = mine(db, gym, member_id)
+    text = " - ".join(x.strip() for x in (b.reason, b.note) if x.strip())
+    if not text:
+        raise HTTPException(400, "Enter a reason or a note")
+    member.last_response_at = now()
+    member.last_response_text = text[:250]
+    for job in db.scalars(
+        select(Job).where(
+            Job.member_id == member.id,
+            Job.kind == "CALL",
+            Job.status.in_(("PENDING", "RETRYING")),
+        )
+    ):
+        job.status = "CANCELLED"
+    record_audit(
+        db,
+        actor=user,
+        gym_id=gym.id,
+        action="MEMBER_RESPONSE_LOGGED",
+        entity="member",
+        entity_id=member.id,
+        after={"response": member.last_response_text},
+    )
+    db.commit()
+    return {"ok": True}
+
+
 @router.get("/dashboard")
 def dash(
     request: Request,
     start_date: dt.date | None = None,
     end_date: dt.date | None = None,
     gym: Gym = Depends(owner),
+    viewer: User = Depends(cur),
     db: Session = Depends(get_db),
 ):
     current_day = today()
@@ -534,7 +550,7 @@ def dash(
         or ""
     )
     month_start = current_day.replace(day=1)
-    return {
+    result = {
         "gym": gym.name,
         "owner_name": (
             profile.owner_name.strip()
@@ -568,22 +584,9 @@ def dash(
             )
         )
         or 0,
-        "month_revenue": db.scalar(
-            select(func.coalesce(func.sum(Payment.amount), 0)).where(
-                Payment.gym_id == gym.id,
-                Payment.paid_on >= month_start,
-                Payment.paid_on <= current_day,
-            )
-        )
-        or 0,
         "period_members": len(range_members),
-        "period_revenue": sum(payment.amount for payment in payments),
         "period_checkins": len(visits),
         "trends": {
-            "revenue": [
-                {"label": label_for(bucket), "revenue": revenue[bucket]}
-                for bucket in buckets
-            ],
             "attendance": [
                 {"label": label_for(bucket), "visits": attendance[bucket]}
                 for bucket in buckets
@@ -591,9 +594,26 @@ def dash(
         },
         "settings": {
             key: getattr(gym, key)
-            for key in ("wa_on", "call_on", "paused", "q_start", "q_end", "inactive_days")
+            for key in (
+                "wa_on", "call_on", "paused", "q_start", "q_end", "inactive_days",
+                "report_on", "report_email", "report_phone", "google_sheet_id",
+            )
+        },
+        "automation": {
+            "expiry_days": reminders.expiry_days(),
+            "expiry_call_days": reminders.expiry_call_days(),
+            "inactive_days": gym.inactive_days,
+            "report_hour": daily_report.report_hour(),
+            "sheets_service_account": google_sheets.service_account_email() if viewer.role == "OWNER" else "",
+            # the owner's e-mail address is only shown to the owner, not to staff accounts
+            "report_recipient": daily_report.owner_email(db, gym)[0] if viewer.role == "OWNER" else "",
+            "report_recipient_source": daily_report.owner_email(db, gym)[1] if viewer.role == "OWNER" else "",
         },
     }
+    if viewer.role != "OWNER":
+        result["settings"]["report_email"] = ""
+        result["settings"]["report_phone"] = ""
+    return result
 
 
 @router.put("/settings")
@@ -603,10 +623,23 @@ def settings(
     user: User = Depends(cur),
     db: Session = Depends(get_db),
 ):
-    before = {key: getattr(gym, key) for key in b.model_dump()}
-    for key, value in b.model_dump().items():
+    values = {k: v for k, v in b.model_dump().items() if v is not None}
+    if "report_email" in values:
+        values["report_email"] = values["report_email"].strip()
+        if values["report_email"] and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", values["report_email"]):
+            raise HTTPException(400, "Enter a valid report e-mail address or leave it empty")
+    if values.get("report_phone", "").strip():
+        values["report_phone"] = phone_of(values["report_phone"])
+        if not re.fullmatch(r"91\d{10}", values["report_phone"]):
+            raise HTTPException(400, "Enter a 10-digit Indian mobile number or leave it empty")
+    elif "report_phone" in values:
+        values["report_phone"] = ""
+    if "google_sheet_id" in values:
+        values["google_sheet_id"] = values["google_sheet_id"].strip()
+    before = {key: getattr(gym, key) for key in values}
+    for key, value in values.items():
         setattr(gym, key, value)
-    after = {key: getattr(gym, key) for key in b.model_dump()}
+    after = {key: getattr(gym, key) for key in values}
     record_audit(
         db,
         actor=user,
@@ -619,6 +652,29 @@ def settings(
     )
     db.commit()
     return {"ok": True}
+
+
+def sync_google_sheet(db, gym, member, payment=None):
+    try:
+        result = google_sheets.sync_member(gym, member)
+        if payment is not None:
+            payment_result = google_sheets.sync_payment(gym, member, payment)
+            result["payment"] = payment_result
+        return result
+    except google_sheets.GoogleSheetsError as error:
+        notify(db, gym.id, f"Google Sheets sync failed: {error}", "ALERT")
+        db.commit()
+        return {"status": "FAILED", "error": str(error)}
+
+
+@router.post("/google-sheet/sync")
+def sync_google_sheet_now(gym: Gym = Depends(owner), db: Session = Depends(get_db)):
+    try:
+        return google_sheets.sync_all(db, gym)
+    except google_sheets.GoogleSheetsError as error:
+        notify(db, gym.id, f"Google Sheets sync failed: {error}", "ALERT")
+        db.commit()
+        raise HTTPException(502, str(error)) from error
 
 
 @router.get("/jobs")

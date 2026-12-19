@@ -60,40 +60,60 @@ class GymSettings(BaseModel):
     q_start: int
     q_end: int
     inactive_days: int
+    # v6 (optional so older clients keep working): nightly report switch and recipient override
+    report_on: bool | None = None
+    report_email: str | None = Field(default=None, max_length=255)
+    report_phone: str | None = Field(default=None, max_length=20)
+    google_sheet_id: str | None = Field(default=None, max_length=200)
+
+
+class MemberResponse(BaseModel):
+    """A call outcome / reason a member gave for not coming, logged by the gym team."""
+
+    reason: str = Field(default="", max_length=40)
+    note: str = Field(default="", max_length=300)
+
+
+
+
 
 
 class PlanCreate(BaseModel):
+    """A plan is sold for ONE billing cycle at ONE price: a monthly plan or a yearly plan."""
     name: str = Field(min_length=1, max_length=80)
-    price: int = Field(ge=1)
-    yearly_price: int = 0
-    member_limit: int = Field(ge=1)
+    billing_cycle: Literal["monthly", "yearly"] = "monthly"
+    price: int = Field(ge=1, le=10_000_000)   # price of one billing period, in rupees
+
+
+class PlanUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    price: int = Field(ge=1, le=10_000_000)   # the billing cycle of an existing plan cannot be changed
 
 
 class SubscriptionActivation(BaseModel):
     plan_id: int
-    months: int = Field(default=1, ge=1, le=36)
+    months: int | None = Field(default=None, ge=1, le=36)   # None = the plan's own period (1 or 12 months)
+
+
+class GymActivation(BaseModel):
+    """Manual activation by the public gym ID that owners and the platform team use, e.g. GYM-10003."""
+    gym_id: str = Field(min_length=1, max_length=32)
+    plan_id: int
+    months: int | None = Field(default=None, ge=1, le=36)
 
 
 class SubscriptionCheckout(BaseModel):
     plan_id: int
-    billing_cycle: Literal["monthly", "yearly"]
+    billing_cycle: Literal["monthly", "yearly"] | None = None   # optional: the plan decides its own cycle
+
+
+class PlanRequest(BaseModel):
+    plan_id: int
 
 
 class MemberImport(BaseModel):
     csv: str
     confirm: bool = False
-
-
-class PublicJoin(BaseModel):
-    name: str
-    phone: str
-    plan: str = "Monthly"
-    cw: bool = False
-    cc: bool = False
-
-
-class EnquiryApproval(BaseModel):
-    amount: int = 0
 
 
 class PhoneInput(BaseModel):
@@ -107,10 +127,6 @@ class OtpVerification(BaseModel):
 
 class ScanApproval(BaseModel):
     session: str
-
-
-class SheetConfig(BaseModel):
-    sheet_id: str
 
 
 class SupportTicketCreate(BaseModel):
@@ -140,26 +156,10 @@ class GymMemberTicketStatus(BaseModel):
     status: Literal["OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED"]
 
 
-class N8nJobCallback(BaseModel):
-    job_id: int
-    status: str
-    error: str = ""
-    provider_id: str = ""
 
 
-class N8nEventIn(BaseModel):
-    event_id: str = Field(min_length=16, max_length=64)
-    public_id: str = Field(min_length=1, max_length=40)
-    event_type: str = Field(alias="type", min_length=1, max_length=80)
-    member_id: int | None = Field(default=None, ge=1)
-    member: str = Field(default="", max_length=160)
-    phone: str = Field(default="", max_length=32)
-    detail: str = Field(default="", max_length=500)
 
 
-class N8nOptOut(BaseModel):
-    public_id: str
-    phone: str
 
 
 class StaffCreate(BaseModel):
@@ -218,6 +218,14 @@ class AssistantQuestion(BaseModel):
 class MonthlyReportRequest(BaseModel):
     month: str | None = None
     force: bool = False
+
+
+class ReportMailConfig(BaseModel):
+    host: str
+    port: int = 587
+    username: str
+    password: str
+    from_addr: str
 
 
 class WhatsAppConfig(BaseModel):

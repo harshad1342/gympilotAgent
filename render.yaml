@@ -1,0 +1,44 @@
+# Render blueprint. The database is external (Neon): paste its URL into DATABASE_URL on both services.
+# Background workers have no free plan, so both use a paid plan here.
+envVarGroups:
+  - name: gympilot-shared
+    envVars:
+      - {key: PYTHON_VERSION, value: 3.12.7}
+      - {key: APP_ENV, value: production}
+      - {key: AUTO_CREATE, value: "0"}
+      - {key: OTP_MOCK, value: "0"}
+      - {key: APP_SECRET, generateValue: true}
+      - {key: EXOTEL_WEBHOOK_SECRET, generateValue: true}
+      - {key: GOOGLE_DRIVE_ENABLED, value: "true"}
+      - {key: GOOGLE_CLIENT_ID, sync: false}
+      - {key: GOOGLE_CLIENT_SECRET, sync: false}
+      - {key: GOOGLE_REDIRECT_URI, sync: false}
+      - {key: TOKEN_ENCRYPTION_KEY, sync: false}
+services:
+  - type: web
+    name: gympilot-web
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    preDeployCommand: alembic upgrade head
+    startCommand: gunicorn -k uvicorn.workers.UvicornWorker -w 2 -b 0.0.0.0:$PORT app:app
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: gympilot-shared
+      - {key: WORKER, value: "0"}
+      - {key: DATABASE_URL, sync: false}
+      - {key: ENC_KEY, sync: false}
+      - {key: PUBLIC_URL, sync: false}
+      - {key: MASTER_EMAIL, sync: false}
+      - {key: MASTER_PASSWORD, sync: false}
+  - type: worker
+    name: gympilot-worker
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python worker.py
+    envVars:
+      - fromGroup: gympilot-shared
+      - {key: DATABASE_URL, sync: false}
+      - {key: ENC_KEY, sync: false}
+      - {key: PUBLIC_URL, sync: false}

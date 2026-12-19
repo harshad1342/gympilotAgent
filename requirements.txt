@@ -8,8 +8,12 @@ pydantic
 openpyxl
 reportlab
 qrcode[pil]
-google-auth
 httpx
 python-dotenv
 alembic
 cryptography
+google-auth
+google-api-python-client
+
+tzdata
+gunicorn

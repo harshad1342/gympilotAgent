@@ -1,4 +1,4 @@
-"""End-to-end check against a RUNNING server: python smoke_test.py  (BASE=http://127.0.0.1:8000)"""
+"""End-to-end check against a RUNNING server: python scripts/live_smoke.py  (BASE=http://127.0.0.1:8000)"""
 import os,random,requests,datetime as dt,io
 B=os.getenv("BASE","http://127.0.0.1:8000")+"/api";R=random.randint(1000,9999);ok=0;bad=0
 def chk(n,c):
@@ -29,7 +29,7 @@ chk("owner can reply to own ticket",call("POST",f"/support/{tid}/messages",A,{"b
 chk("other gym cannot read ticket thread",call("GET",f"/support/{tid}/messages",G).status_code==403)
 call("POST","/agent/run",A);jobs=call("GET","/jobs",A).json();ps={(j["kind"],j["purpose"]) for j in jobs}
 chk("welcome WA queued",("WA","WELCOME") in ps);chk("inactivity WA+call queued",("WA","INACT") in ps and ("CALL","INACT") in ps)
-chk("jobs sent/dispatched",all(j["status"] in("SENT","DISPATCHED") for j in jobs))
+chk("messages sent; calls skipped until Exotel is linked",all(j["status"]==("SKIPPED" if j["kind"]=="CALL" else "SENT") for j in jobs))
 chk("automation history filters by date",len(call("GET",f"/jobs?start_date={today_text}&end_date={today_text}",A).json())>=1)
 url=call("GET","/qr/link",A).json()["url"];tok=url.rstrip("/").split("/")[-1]
 o=requests.post(f"{B}/scan/{tok}/otp",json={"phone":ph}).json();chk("otp issued",bool(o.get("otp")))
@@ -42,9 +42,6 @@ attendance_export=call("GET",f"/attendance/export.xlsx?start_date={today_text}&e
 chk("attendance export endpoint",attendance_export.status_code==200)
 call("POST","/members",G,{"name":"Other","phone":"9000000001","plan":"Monthly"})
 chk("cross-gym scan rejected",requests.post(f"{B}/scan/{tok}/otp",json={"phone":"9000000001"}).status_code==404)
-j=requests.post(f"{B}/public/join/"+call("GET","/dashboard",A).json()["public_id"],json={"name":"Neha","phone":"9111111111","plan":"Monthly","cw":True}).ok
-chk("self-registration",j);e=call("GET","/enquiries",A).json();chk("pending enquiry",len(e)==1)
-chk("owner approves",call("POST",f"/enquiries/{e[0]['id']}/approve",A,{"amount":1500}).ok)
 chk("csv preview",call("POST","/import",A,{"csv":"name,phone,plan\nAmit,9222222222,Monthly\nBad,12,Monthly"}).json()["valid"]==1)
 from openpyxl import Workbook,load_workbook
 attendance_book=load_workbook(io.BytesIO(attendance_export.content),read_only=True,data_only=True) if attendance_export.ok else None
@@ -62,27 +59,6 @@ chk("UPI payment requires transaction reference",invalid_upi.status_code==422)
 upi_renewal=call("POST",f"/members/{mid}/pay",A,{"plan":"Monthly","amount":1200,"method":"upi","upi_app":"phonepe","upi_id":"owner@okaxis","transaction_id":f"UPI-{R}-RENEWAL"})
 renewal_history=call("GET",f"/members/{mid}",A).json() if upi_renewal.ok else {}
 chk("renewal saves UPI receipt details",upi_renewal.ok and any(p["transaction_id"]==f"UPI-{R}-RENEWAL" and p["upi_app"]=="phonepe" for p in renewal_history.get("payments",[])))
-event_headers={"X-GymPilot-Secret":"invalid"}
-unauthorized_event=requests.post(B+"/n8n/event",headers=event_headers,json={"event_id":f"unauthorized-{R:04d}-event","public_id":"unknown","type":"TEST","member_id":mid})
-chk("n8n event endpoint rejects invalid shared secret",unauthorized_event.status_code==401)
-try:
-    from dotenv import dotenv_values
-    test_env=dotenv_values(".env")
-except Exception:
-    test_env={}
-n8n_secret=os.getenv("N8N_SECRET") or test_env.get("N8N_SECRET") or ""
-event_public_id=dashboard_range.json().get("public_id","")
-if n8n_secret:
-    event_payload={"event_id":f"smoke-event-{R:04d}-gym-a","public_id":event_public_id,"type":"SMOKE_TEST","member_id":mid,"member":"Rohit Sharma","phone":"98******12","detail":"event export test"}
-    event_response=requests.post(B+"/n8n/event",headers={"X-GymPilot-Secret":n8n_secret},json=event_payload)
-    chk("n8n event is stored for the owning gym",event_response.ok)
-    duplicate_event=requests.post(B+"/n8n/event",headers={"X-GymPilot-Secret":n8n_secret},json=event_payload)
-    chk("n8n event IDs are idempotent",duplicate_event.ok and duplicate_event.json().get("duplicate") is True)
-    other_gym_id=call("GET","/dashboard",G).json().get("public_id","")
-    cross_tenant_event=dict(event_payload,event_id=f"smoke-event-{R:04d}-cross-gym",public_id=other_gym_id)
-    chk("n8n cannot attach another gym's member to an event",requests.post(B+"/n8n/event",headers={"X-GymPilot-Secret":n8n_secret},json=cross_tenant_event).status_code==404)
-else:
-    print("SKIP n8n event persistence checks: set N8N_SECRET in .env and the server environment")
 def report_sheets(params,token=A):
     response=requests.get(B+"/reports/export.xlsx",headers={"Authorization":"Bearer "+token},params=params)
     if not response.ok:return response.status_code,{}
@@ -101,15 +77,13 @@ report_params["q"]=ph
 report_status,report_rows=report_sheets(report_params)
 contact_filter_ok=all(any(row[2]=="Rohit Sharma" for row in report_rows.get(sheet,[])) for sheet in("Members","Payments","Attendance"))
 contact_filter_ok=contact_filter_ok and any(row[3]=="Rohit Sharma" for row in report_rows.get("Automations",[]))
-if n8n_secret:contact_filter_ok=contact_filter_ok and any(row[4]=="Rohit Sharma" for row in report_rows.get("Events",[]))
 chk("reports filter by contact number across sheets",report_status==200 and contact_filter_ok)
 report_params.update({"start_date":today_text,"end_date":today_text,"q":"UPI Receipt Test"})
 report_status,report_rows=report_sheets(report_params)
 chk("report export includes UPI receipt details",report_status==200 and any(row[2]=="UPI Receipt Test" and row[6]=="upi" and row[7]=="google_pay" and row[8]=="gymuser@okaxis" and row[9]==f"UPI-{R}-RECEIPT" for row in report_rows.get("Payments",[])))
 report_params.update({"start_date":today_text,"end_date":today_text,"q":"Rohit Sharma"})
 report_status,report_rows=report_sheets(report_params)
-recent_events_ok=not n8n_secret or any(row[4]=="Rohit Sharma" for row in report_rows.get("Events",[]))
-chk("reports date range applies each sheet's event date",report_status==200 and not any(row[2]=="Rohit Sharma" for row in report_rows.get("Members",[])) and any(row[2]=="Rohit Sharma" for row in report_rows.get("Payments",[])) and any(row[2]=="Rohit Sharma" for row in report_rows.get("Attendance",[])) and any(row[3]=="Rohit Sharma" for row in report_rows.get("Automations",[])) and recent_events_ok)
+chk("reports date range applies each sheet's event date",report_status==200 and not any(row[2]=="Rohit Sharma" for row in report_rows.get("Members",[])) and any(row[2]=="Rohit Sharma" for row in report_rows.get("Payments",[])) and any(row[2]=="Rohit Sharma" for row in report_rows.get("Attendance",[])) and any(row[3]=="Rohit Sharma" for row in report_rows.get("Automations",[])))
 other_status,other_rows=report_sheets({"start_date":old,"end_date":today_text,"q":"Rohit Sharma"},G)
 chk("owner report excludes another gym's automations and events",other_status==200 and not other_rows.get("Automations") and not other_rows.get("Events"))
 report_params["start_date"]=old;report_params["end_date"]=today_text
@@ -128,7 +102,7 @@ chk("Excel upload confirmation",xlsx_confirm.ok and xlsx_confirm.json().get("imp
 chk("Excel import appears in members",any(m["name"]=="Imported Excel" for m in call("GET","/members",A).json()))
 unsupported=requests.post(B+"/import/upload",headers={"Authorization":"Bearer "+A},data={"confirm":"false"},files={"file":("members.xls",b"x","application/vnd.ms-excel")})
 chk("legacy Excel upload rejected",unsupported.status_code==415)
-chk("excel report",call("GET","/reports/members/xlsx",A).status_code==200);chk("subscription trial",call("GET","/subscription",A).json()["status"]=="ACTIVE")
+chk("excel report",call("GET","/reports/members/xlsx",A).status_code==200);chk("no free trial: a new gym is frozen until it buys a plan",call("GET","/subscription",A).json()["status"]=="NO_PLAN")
 pid=call("GET","/dashboard",A).json()["public_id"]
 chk("create staff",call("POST","/staff",A,{"email":f"s{R}@t.com","password":"Passw0rd!","perms":["view","attendance"]}).ok)
 S=call("POST","/login",j={"email":f"s{R}@t.com","password":"Passw0rd!"}).json()["token"]
@@ -234,5 +208,22 @@ if master_email and master_password:
         print("SKIP master analytics/export: master login unavailable (credentials or MFA required)")
 else:
     print("SKIP master analytics/export: set MASTER_EMAIL and MASTER_PASSWORD in the server environment or .env")
+
+# ---- v6: retention agent, replies, daily owner report ----
+dash6=call("GET","/dashboard",A).json()
+chk("dashboard exposes automation rules",dash6.get("automation",{}).get("expiry_days")==[2,0] and dash6["automation"]["inactive_days"]>=1)
+rs=call("PUT","/settings",A,{**{k:dash6["settings"][k] for k in("wa_on","call_on","paused","q_start","q_end","inactive_days")},"report_on":True,"report_email":"manager@example.com"})
+chk("owner can set report e-mail",rs.ok and call("GET","/dashboard",A).json()["settings"]["report_email"]=="manager@example.com")
+chk("bad report e-mail rejected",call("PUT","/settings",A,{**{k:dash6["settings"][k] for k in("wa_on","call_on","paused","q_start","q_end","inactive_days")},"report_email":"nope"}).status_code==400)
+prev=call("GET","/daily-report",A).json()
+chk("daily report preview",prev.get("recipient")=="manager@example.com" and "Rohit" in prev.get("text","") or "daily report" in prev.get("text",""))
+chk("daily report html present",prev.get("html","").startswith("<!doctype html>"))
+sent=call("POST","/daily-report/send",A)
+chk("daily report send-now responds",sent.ok and sent.json()["status"] in("SENT","NO_SMTP","RETRYING","FAILED"))
+chk("daily report history lists today",len(call("GET","/daily-report/history",A).json())>=1)
+chk("staff cannot read daily report",call("GET","/daily-report",S).status_code==403)
+fu=call("POST",f"/members/{mid}/response",A,{"reason":"Travelling","note":"back Monday"})
+chk("log why member is not coming",fu.ok and "Travelling" in call("GET",f"/members/{mid}",A).json().get("last_response",""))
+call("PUT","/settings",A,{**{k:dash6["settings"][k] for k in("wa_on","call_on","paused","q_start","q_end","inactive_days")},"report_email":""})
 print(f"\n{ok} passed, {bad} failed")
 if bad:raise SystemExit(1)
